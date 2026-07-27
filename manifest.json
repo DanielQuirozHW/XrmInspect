@@ -1,0 +1,49 @@
+{
+  "manifest_version": 3,
+  "name": "XrmInspect",
+  "version": "1.0.0",
+  "description": "Dynamics 365 / Power Platform inspector: forms, fields, subgrids, and more.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.dynamics.com/*",
+        "*://*.powerapps.com/*"
+      ],
+      "js": ["api.js", "features/ui-core.js", "features/form-info.js", "features/form-inspector.js", "features/dependencies.js", "features/solution-checker.js", "features/debug-plugins.js", "features/debug-webresources.js", "features/solution-inspector.js", "features/view-tools.js", "features/workflow-tools.js", "features/validations.js", "features/my-queries.js"],
+      "css": ["sidebar.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "*://*.dynamics.com/*",
+    "*://*.powerapps.com/*"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["sidebar.html", "sidebar.css", "api.js", "icons/*"],
+      "matches": ["*://*.dynamics.com/*", "*://*.powerapps.com/*"]
+    }
+  ]
+}

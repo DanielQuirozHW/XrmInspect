@@ -1,0 +1,117 @@
+/* XrmInspect Sidebar — injected into Dynamics pages */
+
+/* ── FAB wrapper (draggable, fixed-positioned container) ── */
+#xrminspect-fab-wrap {
+  position: fixed;
+  bottom: 28px;
+  right: 18px;
+  z-index: 2147483647;
+}
+
+/* ── FAB ── */
+#xrminspect-fab {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #3b82f6, #7c3aed);
+  border: none;
+  cursor: pointer;
+  box-shadow: 0 4px 20px rgba(59, 130, 246, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.2s, box-shadow 0.2s, background 0.25s;
+  color: #fff;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: -0.5px;
+  user-select: none;
+}
+
+#xrminspect-fab:hover {
+  transform: scale(1.1);
+  box-shadow: 0 6px 28px rgba(59, 130, 246, 0.65);
+}
+
+#xrminspect-fab.open {
+  background: linear-gradient(135deg, #ef4444, #b91c1c);
+  box-shadow: 0 4px 20px rgba(239, 68, 68, 0.45);
+}
+
+/* ── FAB hide button (appears on hover, top-right corner) ── */
+#xrminspect-fab-close {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(20, 23, 32, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #94a3b8;
+  font-size: 9px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s;
+  pointer-events: none;
+  z-index: 1;
+  line-height: 1;
+  padding: 0;
+}
+
+#xrminspect-fab-wrap:hover #xrminspect-fab-close {
+  opacity: 1;
+  pointer-events: all;
+}
+
+#xrminspect-fab-close:hover {
+  background: #ef4444;
+  color: #fff;
+  border-color: #ef4444;
+}
+
+/* ── Sidebar host — CSS custom property lets resize work with the closed position ── */
+#xrminspect-host {
+  --sidebar-width: 380px;
+  position: fixed;
+  top: 0;
+  right: calc(-1 * var(--sidebar-width));
+  width: var(--sidebar-width);
+  height: 100vh;
+  z-index: 2147483645;
+  transition: right 0.22s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.22s ease;
+  pointer-events: none;
+  opacity: 0;
+}
+
+#xrminspect-host.open {
+  right: 0;
+  pointer-events: all;
+  opacity: 1;
+}
+
+/* ── Drag-to-resize handle ── */
+#xrminspect-resize-handle {
+  position: fixed;
+  top: 0;
+  height: 100vh;
+  width: 4px;
+  cursor: ew-resize;
+  z-index: 2147483644;
+  background: transparent;
+  transition: background 0.15s;
+  display: none;
+}
+
+#xrminspect-resize-handle.visible {
+  display: block;
+}
+
+#xrminspect-resize-handle:hover,
+#xrminspect-resize-handle.dragging {
+  background: rgba(59, 130, 246, 0.22);
+}

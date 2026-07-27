@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XrmInspect</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 260px;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      background: #1a1d23;
+      color: #e2e8f0;
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 16px;
+      background: #141720;
+      border-bottom: 1px solid #2d3142;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 12px;
+      color: #fff;
+      letter-spacing: -0.5px;
+    }
+    .title { font-weight: 600; font-size: 15px; color: #f1f5f9; }
+    .subtitle { font-size: 10px; color: #64748b; }
+    .context-section { padding: 12px 16px; border-bottom: 1px solid #2d3142; }
+    .context-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; color: #64748b; margin-bottom: 6px; }
+    .context-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .context-badge.form     { background: #1e3a5f; color: #60a5fa; border: 1px solid #1d4ed8; }
+    .context-badge.solution { background: #1e3f2e; color: #4ade80; border: 1px solid #16a34a; }
+    .context-badge.view     { background: #2d1f3f; color: #c084fc; border: 1px solid #7c3aed; }
+    .context-badge.workflow { background: #3a2008; color: #fb923c; border: 1px solid #c2410c; }
+    .context-badge.default  { background: #1e2130; color: #94a3b8; border: 1px solid #475569; }
+    .context-badge.unknown  { background: #1e2130; color: #64748b; border: 1px solid #334155; }
+    .dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: currentColor;
+    }
+    .actions { padding: 12px 16px; }
+    .btn-open {
+      width: 100%;
+      padding: 9px 14px;
+      background: linear-gradient(135deg, #3b82f6, #6d28d9);
+      color: #fff;
+      border: none;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    .btn-open:hover { opacity: 0.88; }
+    .btn-open:disabled { opacity: 0.4; cursor: not-allowed; }
+    .not-dynamics {
+      padding: 16px;
+      text-align: center;
+      color: #64748b;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .not-dynamics strong { display: block; color: #94a3b8; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="logo">Xi</div>
+    <div>
+      <div class="title">XrmInspect</div>
+      <div class="subtitle">Dynamics 365 Inspector</div>
+    </div>
+  </div>
+
+  <div id="main-content">
+    <div class="not-dynamics">
+      <strong>No es una página de Dynamics</strong>
+      Navegá a una página de Dynamics 365 o Power Apps para usar XrmInspect.
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

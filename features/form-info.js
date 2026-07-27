@@ -1,0 +1,812 @@
+// XrmInspect — form-info.js
+// Form Info card, Entity Metadata panel, Form Feature section builder
+
+function tryAutoLoadFormInfo(delay) {
+  state.formInfoError = null;
+  setTimeout(async () => {
+    const r = await runInPageContext(getFormInfo, []);
+    if (!r.error) { state.formInfo = r; state.formInfoError = null; }
+    else { state.formInfoError = r.error; }
+    renderSidebar();
+  }, delay || 300);
+}
+
+function buildFormInfoCard() {
+  const info = state.formInfo;
+
+  if (!info) {
+    if (state.formInfoError) return h('div', { class: 'error-box', style: 'margin-bottom:8px;' }, '⚠ ' + state.formInfoError);
+    return h('div', { style: 'padding:4px 0 8px;' }, spinner('Cargando info del formulario…'));
+  }
+
+  const api = window.XrmInspectAPI;
+  const orgUrl = api ? api.getOrgUrl() : window.location.origin;
+
+  const card = h('div', { class: 'form-info-card' });
+
+  // ── Header: entity name + open record ──────────────────────────────────
+  const openRecordBtn = h('button', { class: 'form-info-entity-link' }, '↗');
+  openRecordBtn.title = 'Abrir registro en nueva pestaña';
+  openRecordBtn.addEventListener('click', () => window.open(window.location.href, '_blank'));
+  card.appendChild(h('div', { class: 'form-info-entity-row' },
+    h('span', { class: 'form-info-entity-name' }, info.entityName || '—'),
+    openRecordBtn
+  ));
+  card.appendChild(h('div', { class: 'form-info-form-label' }, info.formName || '—'));
+  card.appendChild(h('hr', { class: 'form-info-divider' }));
+
+  // ── Data rows ──────────────────────────────────────────────────────────
+  const rows = h('div', { class: 'form-info-rows' });
+  function infoRow(label, value) {
+    if (!value) return null;
+    const shortVal = value.length > 28 ? value.substring(0, 28) + '…' : value;
+    const cb = h('button', { class: 'form-info-btn' }, 'Copiar');
+    cb.addEventListener('click', () => copyText(value, cb));
+    return h('div', { class: 'form-info-row' },
+      h('span', { class: 'form-info-row-label' }, label),
+      h('span', { class: 'form-info-row-value', title: value }, shortVal),
+      cb
+    );
+  }
+  [['Registro', info.recordId], ['Formulario', info.formName], ['Form ID', info.formId]]
+    .forEach(([lbl, val]) => { const r = infoRow(lbl, val); if (r) rows.appendChild(r); });
+  card.appendChild(rows);
+  card.appendChild(h('hr', { class: 'form-info-divider' }));
+
+  // ── Copy actions ────────────────────────────────────────────────────────
+  const copyActions = h('div', { class: 'form-info-actions' });
+  function qCopy(label, getValue) {
+    const btn = h('button', { class: 'form-info-btn' }, label);
+    btn.addEventListener('click', () => { const v = getValue(); if (v) copyText(v, btn); });
+    return btn;
+  }
+  copyActions.appendChild(qCopy('Copiar GUID',    () => info.recordId));
+  copyActions.appendChild(qCopy('Copiar Entidad', () => info.entityName));
+  if (info.formId) copyActions.appendChild(qCopy('Copiar Form ID', () => info.formId));
+  copyActions.appendChild(qCopy('Copiar URL',     () => window.location.href));
+  card.appendChild(copyActions);
+
+  // ── Tool actions ────────────────────────────────────────────────────────
+  const toolActions = h('div', { class: 'form-info-actions', style: 'border-top:1px solid #252a3d;' });
+
+  if (info.formId && api) {
+    // Copiar XML
+    const cpXmlBtn = h('button', { class: 'form-info-btn' }, '📋 Copiar XML');
+    cpXmlBtn.addEventListener('click', async () => {
+      cpXmlBtn.disabled = true; cpXmlBtn.textContent = '⏳';
+      try {
+        const data = await api.getSystemFormXml(info.formId);
+        if (data && data.formxml) {
+          await navigator.clipboard.writeText(data.formxml);
+          cpXmlBtn.textContent = '✓ Copiado';
+        } else { cpXmlBtn.textContent = '⚠ Sin XML'; }
+      } catch (_) { cpXmlBtn.textContent = '⚠ Error'; }
+      setTimeout(() => { cpXmlBtn.disabled = false; cpXmlBtn.textContent = '📋 Copiar XML'; }, 2000);
+    });
+    toolActions.appendChild(cpXmlBtn);
+
+    // Descargar XML
+    const dlXmlBtn = h('button', { class: 'form-info-btn' }, '⬇ XML');
+    dlXmlBtn.title = 'Descargar FormXML como archivo .xml';
+    dlXmlBtn.addEventListener('click', async () => {
+      dlXmlBtn.disabled = true; dlXmlBtn.textContent = '…';
+      try {
+        const data = await api.getSystemFormXml(info.formId);
+        if (data && data.formxml) {
+          const blob = new Blob([data.formxml], { type: 'application/xml' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = (info.formName || 'form').replace(/[^\w\s-]/g, '').trim() + '.xml';
+          a.click();
+          URL.revokeObjectURL(a.href);
+        }
+      } catch (_) {}
+      dlXmlBtn.disabled = false; dlXmlBtn.textContent = '⬇ XML';
+    });
+    toolActions.appendChild(dlXmlBtn);
+  }
+
+  if (info.entityName && api) {
+    const metaBtn = h('button', { class: 'form-info-btn' }, '📊 Metadata');
+    metaBtn.addEventListener('click', async () => {
+      if (state.entityMetadataResult && state.entityMetadataResult.loading) return;
+      if (state.entityMetadataResult) { state.entityMetadataResult = null; renderSidebar(); return; }
+      state.entityMetadataResult = { loading: true, entityName: info.entityName };
+      renderSidebar();
+      try {
+        const [attrsData, optData, picklistData, formsData] = await Promise.all([
+          api.getEntityAttributes(info.entityName),
+          api.getStateStatusOptions(info.entityName),
+          api.getPicklistOptions(info.entityName),
+          api.rawGet(`/api/data/v9.2/systemforms?$filter=objecttypecode eq '${info.entityName}' and type eq 2&$select=name,type,ismanaged,modifiedon,createdon&$top=200`).catch(() => null),
+        ]);
+        state.entityMetadataResult = {
+          entityName: info.entityName,
+          attributes: attrsData.value || [],
+          stateOptions: optData.stateOptions || [],
+          statusOptions: optData.statusOptions || [],
+          picklistOptions: picklistData || {},
+          forms: (formsData && formsData.value || []).filter(f => f.type !== 0),
+        };
+      } catch (e) { state.entityMetadataResult = { entityName: info.entityName, error: e.message }; }
+      renderSidebar();
+    });
+    toolActions.appendChild(metaBtn);
+  }
+
+  if (info.formId) {
+    const editBtn = h('button', { class: 'form-info-btn' }, '✏️ Editar');
+    editBtn.addEventListener('click', () =>
+      window.open(`${orgUrl}/tools/formEditor/formEditor.aspx?formId=%7B${info.formId}%7D`, '_blank')
+    );
+    toolActions.appendChild(editBtn);
+  }
+
+  const openEntityBtn = h('button', { class: 'form-info-btn' }, '🗂 Entidad');
+  openEntityBtn.addEventListener('click', async () => {
+    if (!api) return;
+    openEntityBtn.disabled = true; openEntityBtn.textContent = '…';
+    try {
+      const data = await api.getEntityMetadataId(info.entityName);
+      window.open(`${orgUrl}/tools/systemcustomization/entities/manageentity.aspx?appSolutionId=%7B00000001-0000-0000-0000-00000000000%7D&id=%7B${data.MetadataId}%7D`, '_blank');
+    } catch (_) { openEntityBtn.textContent = '⚠'; }
+    setTimeout(() => { openEntityBtn.textContent = '🗂 Entidad'; openEntityBtn.disabled = false; }, 1500);
+  });
+  toolActions.appendChild(openEntityBtn);
+
+  const bizRulesBtn = h('button', { class: 'form-info-btn' }, '📋 Reglas');
+  bizRulesBtn.addEventListener('click', () =>
+    window.open(`${orgUrl}/main.aspx?pagetype=entitylist&etn=workflow&viewid=%7b00000000-0000-0000-00AA-000010001003%7d&viewtype=1039&extraqs=primaryentitytypecode%3D${info.entityName}%26category%3D2`, '_blank')
+  );
+  toolActions.appendChild(bizRulesBtn);
+
+  if (info.formId && api) {
+    const formEventsBtn = h('button', { class: 'form-info-btn' }, '📋 Form Events');
+    formEventsBtn.addEventListener('click', async () => {
+      if (formEventsBtn.disabled) return;
+      formEventsBtn.disabled = true;
+      formEventsBtn.textContent = '⏳ Cargando…';
+      try {
+        const formData = await api.getSystemFormXml(info.formId);
+        if (!formData || !formData.formxml) throw new Error('Sin FormXML');
+
+        const doc = new DOMParser().parseFromString(formData.formxml, 'application/xml');
+
+        // Single pass over all events — split by presence of "attribute" attr
+        const formEvents = [], fieldEvents = [];
+        doc.querySelectorAll('events > event').forEach(ev => {
+          const evName   = ev.getAttribute('name') || '';
+          const fieldAttr = ev.getAttribute('attribute');
+          ev.querySelectorAll('Handler').forEach(hEl => {
+            const lib      = hEl.getAttribute('libraryName') || '';
+            const fn       = hEl.getAttribute('functionName') || '';
+            const disabled = hEl.getAttribute('enabled') === 'false';
+            if (fieldAttr != null) {
+              fieldEvents.push({ field: fieldAttr, type: evName, lib, fn, disabled });
+            } else {
+              formEvents.push({ type: evName, lib, fn, disabled });
+            }
+          });
+        });
+
+        // Collect unique library names, excluding system libs
+        const EXCLUDE = ['/_static/', 'ClientGlobalContext'];
+        const libNames = [...new Set(
+          [...formEvents, ...fieldEvents]
+            .map(e => e.lib)
+            .filter(l => l && !EXCLUDE.some(ex => l.includes(ex)))
+        )];
+
+        // Fetch all web resources in parallel
+        const wrMap = {};
+        await Promise.all(libNames.map(async libName => {
+          try {
+            const r = await api.rawGet(`/api/data/v9.2/webresourceset?$filter=name eq '${libName}'&$select=name,content&$top=1`);
+            if (r && r.value && r.value[0] && r.value[0].content) {
+              const bytes = Uint8Array.from(atob(r.value[0].content), c => c.charCodeAt(0));
+              wrMap[libName] = new TextDecoder('utf-8').decode(bytes);
+            }
+          } catch (_) {}
+        }));
+
+        // Build output
+        const lines = [];
+        lines.push('=== FORM EVENTS & WEB RESOURCES ===');
+        lines.push(`Form: ${info.formName || '—'}`);
+        lines.push(`Entity: ${info.entityName || '—'}`);
+        lines.push('');
+
+        lines.push('--- FORM EVENTS ---');
+        if (formEvents.length) {
+          const byType = {};
+          formEvents.forEach(e => { (byType[e.type] = byType[e.type] || []).push(e); });
+          Object.entries(byType).forEach(([type, evts], i) => {
+            if (i > 0) lines.push('');
+            lines.push(`${type}:`);
+            evts.forEach(e => lines.push(`  ${e.disabled ? '⛔' : '✅'} ${e.lib} → ${e.fn}`));
+          });
+        } else {
+          lines.push('(sin eventos)');
+        }
+        lines.push('');
+
+        lines.push('--- FIELD EVENTS ---');
+        if (fieldEvents.length) {
+          const byField = {};
+          fieldEvents.forEach(e => {
+            const key = `${e.field}\x00${e.type}`;
+            (byField[key] = byField[key] || { field: e.field, type: e.type, evts: [] }).evts.push(e);
+          });
+          Object.values(byField).forEach((group, i) => {
+            if (i > 0) lines.push('');
+            lines.push(`${group.field} (${group.type}):`);
+            group.evts.forEach(e => lines.push(`  ${e.disabled ? '⛔' : '✅'} ${e.lib} → ${e.fn}`));
+          });
+        } else {
+          lines.push('(sin eventos)');
+        }
+
+        libNames.forEach(libName => {
+          lines.push('');
+          lines.push(`--- WEB RESOURCE: ${libName} ---`);
+          lines.push(wrMap[libName] != null ? wrMap[libName] : '(no encontrado)');
+        });
+
+        await navigator.clipboard.writeText(lines.join('\n'));
+        formEventsBtn.textContent = '✓ Copiado';
+      } catch (_) {
+        formEventsBtn.textContent = '⚠ Error';
+      }
+      setTimeout(() => { formEventsBtn.disabled = false; formEventsBtn.textContent = '📋 Form Events'; }, 2000);
+    });
+    toolActions.appendChild(formEventsBtn);
+  }
+
+  card.appendChild(toolActions);
+
+  // ── Metadata panel ─────────────────────────────────────────────────────
+  if (state.entityMetadataResult) card.appendChild(buildEntityMetadataPanel(state.entityMetadataResult));
+
+  return card;
+}
+
+function buildEntityMetadataPanel(result) {
+  const FIELD_TYPES = {
+    'StringType': 'Texto', 'MemoType': 'Texto multilínea', 'IntegerType': 'Número entero',
+    'DecimalType': 'Decimal', 'DoubleType': 'Número flotante', 'MoneyType': 'Moneda',
+    'BooleanType': 'Dos opciones', 'DateTimeType': 'Fecha y hora', 'LookupType': 'Búsqueda',
+    'OwnerType': 'Propietario', 'PicklistType': 'Conjunto de opciones',
+    'MultiSelectPicklistType': 'Conjunto múltiple', 'StateType': 'Estado',
+    'StatusType': 'Razón para el estado', 'UniqueidentifierType': 'Identificador único',
+    'VirtualType': 'Virtual', 'BigIntType': 'Entero grande', 'EntityNameType': 'Nombre de entidad',
+    'ImageType': 'Imagen', 'FileType': 'Archivo',
+  };
+
+  const panel = h('div', { class: 'xml-panel' });
+  const closeBtn = h('button', { class: 'results-close', onclick: () => { state.entityMetadataResult = null; renderSidebar(); } }, '✕');
+  panel.appendChild(h('div', { class: 'xml-panel-bar' },
+    h('span', {}, `📊 Metadata — ${result.entityName}`),
+    closeBtn
+  ));
+  if (result.loading) { panel.appendChild(h('div', { style: 'padding:10px;' }, spinner())); return panel; }
+  if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  const content = h('div', { style: 'padding:10px;' });
+
+  const dlBtn = h('button', { class: 'form-info-btn', style: 'margin-bottom:8px;' }, '⬇ Descargar JSON');
+  dlBtn.addEventListener('click', () => {
+    const json = JSON.stringify(result.attributes, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = result.entityName + '-metadata.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  content.appendChild(dlBtn);
+
+  const searchInput = h('input', { class: 'meta-search', type: 'text', placeholder: '🔍 Buscar campo…' });
+  content.appendChild(searchInput);
+
+  const KEY_SYSTEM = ['statecode','statuscode','createdon','modifiedon','createdby','modifiedby','ownerid'];
+
+  // Exclude VirtualType fields — auxiliary name fields, not real attributes
+  const attrs = (result.attributes || []).filter(a => {
+    const t = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '');
+    return t !== 'VirtualType';
+  });
+
+  // Build options maps
+  const stateMap = {}, statusMap = {}, statusStateMap = {};
+  (result.stateOptions || []).forEach(attr => {
+    if (attr.OptionSet && attr.OptionSet.Options) {
+      attr.OptionSet.Options.forEach(o => {
+        stateMap[o.Value] = (o.Label && o.Label.UserLocalizedLabel && o.Label.UserLocalizedLabel.Label) || String(o.Value);
+      });
+    }
+  });
+  (result.statusOptions || []).forEach(attr => {
+    if (attr.OptionSet && attr.OptionSet.Options) {
+      attr.OptionSet.Options.forEach(o => {
+        statusMap[o.Value] = (o.Label && o.Label.UserLocalizedLabel && o.Label.UserLocalizedLabel.Label) || String(o.Value);
+        statusStateMap[o.Value] = o.State;
+      });
+    }
+  });
+  // "statuscode(v) → statecode(s)" — flags status options whose state id doesn't exist
+  function describeStatusOption(v, label) {
+    const stateVal = statusStateMap[v];
+    if (stateVal == null) return `${label}(${v})[Estado:⚠ sin definir]`;
+    const stateLabel = stateMap[stateVal];
+    return stateLabel != null
+      ? `${label}(${v})[Estado:${stateLabel}(${stateVal})]`
+      : `${label}(${v})[Estado:⚠ id ${stateVal} inválido]`;
+  }
+  const picklistOptions = result.picklistOptions || {};
+
+  const customAttrs = attrs.filter(a => a.IsCustomAttribute);
+  const systemAttrs = attrs.filter(a => KEY_SYSTEM.includes(a.LogicalName));
+
+  const copyAllBtn = h('button', { class: 'form-info-btn', style: 'margin:0 0 8px 6px;' }, '📋 Copiar todo');
+  copyAllBtn.addEventListener('click', async () => {
+    if (copyAllBtn.disabled) return;
+    copyAllBtn.disabled = true;
+    copyAllBtn.textContent = '⏳ Cargando…';
+    const api = window.XrmInspectAPI;
+    try {
+      const [data, attrData] = await Promise.all([
+        api.rawGet(
+          `/api/data/v9.2/EntityDefinitions(LogicalName='${result.entityName}')?$select=PrimaryIdAttribute,PrimaryNameAttribute,DisplayName&$expand=OneToManyRelationships,ManyToOneRelationships,ManyToManyRelationships`
+        ),
+        api.rawGet(
+          `/api/data/v9.2/EntityDefinitions(LogicalName='${result.entityName}')?$select=LogicalName&$expand=Attributes`
+        ),
+      ]);
+      const attrDetailMap = new Map((attrData.Attributes || []).map(a => [a.LogicalName, a]));
+
+      // Parallel: views, workflows, business rules, actions
+      const en = result.entityName;
+      const [viewsRes, formsRes, wfRes, brRes, actionsRes] = await Promise.all([
+        api.rawGet(`/api/data/v9.2/savedqueries?$filter=returnedtypecode eq '${en}' and querytype ne 64&$select=name,querytype,statecode,modifiedon&$orderby=name&$top=200`).catch(() => null),
+        api.rawGet(`/api/data/v9.2/systemforms?$filter=objecttypecode eq '${en}' and type eq 2&$select=name,type,ismanaged&$top=200`).catch(() => null),
+        api.rawGet(`/api/data/v9.2/workflows?$filter=primaryentity eq '${en}' and (category eq 0 or category eq 5)&$select=name,category,statecode,createdon,modifiedon,workflowid&$orderby=name&$top=200`).catch(() => null),
+        api.rawGet(`/api/data/v9.2/workflows?$filter=primaryentity eq '${en}' and category eq 2&$select=name,statecode,createdon,modifiedon&$orderby=name&$top=200`).catch(() => null),
+        api.rawGet(`/api/data/v9.2/workflows?$filter=primaryentity eq '${en}' and category eq 3&$select=name,statecode,createdon,modifiedon&$orderby=name&$top=200`).catch(() => null),
+      ]);
+
+      // Sequential: plugin steps (filters → steps → plugintypes → assemblies)
+      let pluginStepsGroups = null;
+      try {
+        const filtersRes = await api.rawGet(`/api/data/v9.2/sdkmessagefilters?$filter=primaryobjecttypecode eq '${en}'&$select=sdkmessagefilterid`);
+        const filterIds = (filtersRes.value || []).map(f => f.sdkmessagefilterid);
+        if (filterIds.length) {
+          const allSteps = [];
+          for (let i = 0; i < filterIds.length; i += 5) {
+            const chunk = filterIds.slice(i, i + 5);
+            const fe = chunk.map(id => `_sdkmessagefilterid_value eq ${id}`).join(' or ');
+            try {
+              const stepsRes = await api.rawGet(`/api/data/v9.2/sdkmessageprocessingsteps?$filter=(${fe})&$select=name,statecode,stage,_plugintypeid_value,sdkmessageprocessingstepid,modifiedon&$expand=sdkmessageid($select=name)&$top=200`);
+              allSteps.push(...(stepsRes.value || []));
+            } catch (_) {}
+          }
+          const ptIds = [...new Set(allSteps.map(s => s._plugintypeid_value).filter(Boolean))];
+          const ptMap = new Map();
+          for (let i = 0; i < ptIds.length; i += 10) {
+            const chunk = ptIds.slice(i, i + 10);
+            const fe = chunk.map(id => `plugintypeid eq ${id}`).join(' or ');
+            try {
+              const ptRes = await api.rawGet(`/api/data/v9.2/plugintypes?$filter=(${fe})&$select=plugintypeid,assemblyname,_pluginassemblyid_value`);
+              (ptRes.value || []).forEach(pt => ptMap.set(pt.plugintypeid, pt));
+            } catch (_) {}
+          }
+          const asmIds = [...new Set([...ptMap.values()].map(pt => pt._pluginassemblyid_value).filter(Boolean))];
+          const asmMap = new Map();
+          for (let i = 0; i < asmIds.length; i += 10) {
+            const chunk = asmIds.slice(i, i + 10);
+            const fe = chunk.map(id => `pluginassemblyid eq ${id}`).join(' or ');
+            try {
+              const asmRes = await api.rawGet(`/api/data/v9.2/pluginassemblies?$filter=(${fe})&$select=pluginassemblyid,name,version,content`);
+              (asmRes.value || []).forEach(asm => asmMap.set(asm.pluginassemblyid, asm));
+            } catch (_) {}
+          }
+          const byAsm = new Map();
+          allSteps.forEach(step => {
+            const pt  = ptMap.get(step._plugintypeid_value);
+            const asm = pt ? asmMap.get(pt._pluginassemblyid_value) : null;
+            const key = (asm ? asm.pluginassemblyid : null) || step._plugintypeid_value || 'unknown';
+            if (!byAsm.has(key)) byAsm.set(key, {
+              name:      asm ? asm.name    : (pt ? pt.assemblyname : '?'),
+              version:   asm ? asm.version : '',
+              content:   asm ? (asm.content || '') : '',
+              assemblyId: key,
+              steps: [],
+            });
+            byAsm.get(key).steps.push(step);
+          });
+          pluginStepsGroups = [...byAsm.values()];
+        }
+      } catch (_) {}
+
+      const lines = [];
+      const dn = (data.DisplayName && data.DisplayName.UserLocalizedLabel && data.DisplayName.UserLocalizedLabel.Label) || '';
+      lines.push(`=== ENTIDAD: ${result.entityName} ===`);
+      if (dn) lines.push(`Nombre: ${dn}`);
+      lines.push(`Clave primaria: ${data.PrimaryIdAttribute || '—'}`);
+      lines.push(`Campo nombre: ${data.PrimaryNameAttribute || '—'}`);
+      lines.push('');
+      const allAttrs = (result.attributes || []).filter(a => {
+        const t = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '');
+        if (t === 'VirtualType' || a.AttributeType === 'Virtual') return false;
+        const ln = a.LogicalName || '';
+        if (!a.IsCustomAttribute && a.IsValidForRead && a.AttributeType === 'String' &&
+            (ln.endsWith('name') || ln.endsWith('yominame'))) return false;
+        return true;
+      });
+      const custA = allAttrs.filter(a => a.IsCustomAttribute);
+      const sysA  = allAttrs.filter(a => !a.IsCustomAttribute);
+      lines.push(`--- CAMPOS (${custA.length} custom + ${sysA.length} system) ---`);
+      [...custA, ...sysA].forEach(a => {
+        const d      = attrDetailMap.get(a.LogicalName) || a;
+        const rawType  = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '');
+        const friendly = FIELD_TYPES[rawType] || rawType;
+        const attrDN   = (a.DisplayName && a.DisplayName.UserLocalizedLabel && a.DisplayName.UserLocalizedLabel.Label) || '';
+        const reqVal   = (a.RequiredLevel && a.RequiredLevel.Value) ? a.RequiredLevel.Value : '';
+        let typeDesc = friendly;
+        if (rawType === 'LookupType' || rawType === 'OwnerType' || rawType === 'CustomerType') {
+          const targets = (d.Targets || []).join(', ');
+          if (targets) typeDesc += ' → ' + targets;
+        } else if (rawType === 'PicklistType' || rawType === 'MultiSelectPicklistType') {
+          const opts = picklistOptions[a.LogicalName] || [];
+          if (opts.length) {
+            typeDesc = 'OptionSet: ' + opts.map(o => {
+              const lbl = (o.Label && o.Label.UserLocalizedLabel && o.Label.UserLocalizedLabel.Label) || String(o.Value);
+              return `${lbl}(${o.Value})`;
+            }).join(', ');
+          }
+        } else if (rawType === 'StateType') {
+          const entries = Object.entries(stateMap);
+          if (entries.length) typeDesc = 'OptionSet: ' + entries.map(([v, l]) => `${l}(${v})`).join(', ');
+        } else if (rawType === 'StatusType') {
+          const entries = Object.entries(statusMap);
+          if (entries.length) typeDesc = 'OptionSet: ' + entries.map(([v, l]) => describeStatusOption(v, l)).join(', ');
+        } else if (rawType === 'StringType' || rawType === 'MemoType') {
+          if (d.MaxLength != null) typeDesc += `[MaxLength=${d.MaxLength}]`;
+        } else if (rawType === 'IntegerType' || rawType === 'DecimalType' || rawType === 'DoubleType' || rawType === 'MoneyType' || rawType === 'BigIntType') {
+          if (d.MinValue != null && d.MaxValue != null) typeDesc += `[${d.MinValue}-${d.MaxValue}]`;
+        }
+        const flags = [];
+        if (d.SourceType === 1) flags.push('Calculado');
+        else if (d.SourceType === 2) flags.push('Resumen');
+        if (reqVal === 'ApplicationRequired') flags.push('Requerido');
+        else if (reqVal === 'SystemRequired') flags.push('Req.Sistema');
+        if (flags.length) typeDesc += ' [' + flags.join(', ') + ']';
+        const parts = [a.LogicalName];
+        if (attrDN) parts.push(attrDN);
+        parts.push(typeDesc);
+        lines.push(parts.join(' | '));
+      });
+      lines.push('');
+      const oneMany = (data.OneToManyRelationships || []).slice().sort((a, b) => a.SchemaName.localeCompare(b.SchemaName));
+      lines.push(`--- 1:N RELATIONSHIPS (${oneMany.length}) ---`);
+      oneMany.forEach(r => lines.push(`${r.SchemaName} | related: ${r.ReferencingEntity} | via: ${r.ReferencingAttribute}`));
+      lines.push('');
+      const manyOne = (data.ManyToOneRelationships || []).slice().sort((a, b) => a.SchemaName.localeCompare(b.SchemaName));
+      lines.push(`--- N:1 RELATIONSHIPS (${manyOne.length}) ---`);
+      manyOne.forEach(r => lines.push(`${r.SchemaName} | related: ${r.ReferencedEntity} | via: ${r.ReferencingAttribute}`));
+      lines.push('');
+      const manyMany = (data.ManyToManyRelationships || []).slice().sort((a, b) => a.SchemaName.localeCompare(b.SchemaName));
+      lines.push(`--- N:N RELATIONSHIPS (${manyMany.length}) ---`);
+      manyMany.forEach(r => {
+        const rel = (r.Entity1LogicalName === result.entityName) ? r.Entity2LogicalName : r.Entity1LogicalName;
+        lines.push(`${r.SchemaName} | related: ${rel}`);
+      });
+
+      // statecode priority for workflows: 1 (Activo) > 0 (Borrador) > 2 (Inactivo)
+      function wfPriority(sc) { return sc === 1 ? 0 : sc === 0 ? 1 : 2; }
+      function wfIcon(sc) { return sc === 1 ? '✅' : sc === 2 ? '❌' : '📝'; }
+      function dedupByName(arr) {
+        const map = new Map();
+        arr.forEach(w => {
+          const cur = map.get(w.name);
+          if (!cur) { map.set(w.name, w); return; }
+          const wp = wfPriority(w.statecode), cp = wfPriority(cur.statecode);
+          if (wp < cp) { map.set(w.name, w); return; }
+          if (wp === cp && (w.modifiedon || '') > (cur.modifiedon || '')) map.set(w.name, w);
+        });
+        return [...map.values()].sort((a, b) => wfPriority(a.statecode) - wfPriority(b.statecode));
+      }
+
+      // VIEWS
+      const QUERY_TYPE_NAMES = { 0: 'Principal', 1: 'Personal', 2: 'Vista asociada', 4: 'Búsqueda rápida', 8192: 'Búsqueda avanzada' };
+      const views = ((viewsRes && viewsRes.value) || []).slice().sort((a, b) => a.statecode - b.statecode);
+      lines.push('');
+      lines.push(`--- VISTAS (${views.length}) ---`);
+      views.forEach(v => {
+        const typeName   = QUERY_TYPE_NAMES[v.querytype] || `Tipo ${v.querytype}`;
+        const stateLabel = v.statecode === 0 ? 'Activa' : 'Inactiva';
+        lines.push(`${v.statecode === 0 ? '✅' : '❌'} ${v.name} | ${typeName} | ${stateLabel}`);
+      });
+
+      // FORMULARIOS
+      const FORM_TYPE_NAMES = { 2: 'Principal', 6: 'Creación rápida', 7: 'Tarjeta', 0: 'Panel de actividades', 1: 'Panel de actividades', 5: 'Móvil', 11: 'Diálogo' };
+      const forms = ((formsRes && formsRes.value) || []).filter(f => f.type !== 0).slice().sort((a, b) => {
+        if (a.type !== b.type) return a.type - b.type;
+        return (a.name || '').localeCompare(b.name || '');
+      });
+      // Fetch formxml for each form to compute hash
+      const formXmlMap = {};
+      await Promise.all(forms.map(async f => {
+        try {
+          const r = await api.rawGet(`/api/data/v9.2/systemforms(${f.formid})?$select=formxml`);
+          if (r && r.formxml) formXmlMap[f.formid] = shortHash(r.formxml);
+        } catch (_) {}
+      }));
+      lines.push('');
+      lines.push(`--- FORMULARIOS (${forms.length}) ---`);
+      forms.forEach(f => {
+        const typeName = FORM_TYPE_NAMES[f.type] || `Tipo ${f.type}`;
+        const icon     = f.ismanaged === false ? '✅' : '🔒';
+        const hash     = formXmlMap[f.formid] ? ` | Hash: ${formXmlMap[f.formid]}` : '';
+        lines.push(`${icon} ${f.name} | ${typeName}${hash}`);
+      });
+
+      function shortHash(base64str) {
+        if (!base64str) return '(sin contenido)';
+        let h = 0x811c9dc5;
+        for (let i = 0; i < Math.min(base64str.length, 50000); i++) {
+          h ^= base64str.charCodeAt(i);
+          h = (Math.imul(h, 0x01000193) >>> 0);
+        }
+        return (h >>> 0).toString(16).padStart(8, '0');
+      }
+
+      // PLUGIN STEPS
+      if (pluginStepsGroups !== null) {
+        const STAGES = { 10: 'PreValidation', 20: 'PreOperation', 40: 'PostOperation' };
+        const ASM_EXCLUDE = ['Microsoft.', 'System.', 'mscorlib', 'msdyn_', 'Dynamics.', 'msdyncrmWorkflowTools', 'LAT.WorkflowUtilities', 'Kaskela'];
+        const filteredGroups = pluginStepsGroups
+          .filter(g => !ASM_EXCLUDE.some(prefix => g.name.startsWith(prefix)))
+          .map(g => ({ ...g, steps: g.steps.filter(s => s.name && s.name.trim()) }))
+          .filter(g => g.steps.length > 0)
+          .sort((a, b) => {
+            const aHasActive = a.steps.some(s => s.statecode === 0) ? 0 : 1;
+            const bHasActive = b.steps.some(s => s.statecode === 0) ? 0 : 1;
+            return aHasActive - bHasActive;
+          });
+        const totalSteps = filteredGroups.reduce((s, g) => s + g.steps.length, 0);
+        lines.push('');
+        lines.push(`--- PLUGIN STEPS (${totalSteps}) ---`);
+        filteredGroups.forEach(group => {
+          const asmLabel = group.name + (group.version ? ' v' + group.version : '') + ` (id: ${group.assemblyId})`;
+          lines.push(`${asmLabel} | Hash: ${shortHash(group.content)}`);
+          group.steps.forEach(step => {
+            const msgName   = (step.sdkmessageid && step.sdkmessageid.name) || '';
+            const stageName = STAGES[step.stage] || String(step.stage);
+            lines.push(`  ${step.statecode === 0 ? '✅' : '❌'} ${step.name} | ${stageName} | ${msgName}`);
+          });
+        });
+      }
+
+      // PROCESOS (Workflows & Flows)
+      const CAT_NAMES = { 0: 'Proceso', 5: 'Modern Flow' };
+      const wfs = dedupByName((wfRes && wfRes.value) || []);
+      lines.push('');
+      lines.push(`--- PROCESOS (${wfs.length}) ---`);
+      wfs.forEach(w => lines.push(`${wfIcon(w.statecode)} ${w.name} | ${CAT_NAMES[w.category] || `Cat${w.category}`}`));
+
+      // WORKFLOW ASSEMBLIES — extract assembly refs from active workflow XAML
+      const activeWfs = wfs.filter(w => w.statecode === 1 && w.workflowid);
+      const xamlWfs = await Promise.all(
+        activeWfs.map(w =>
+          api.rawGet(`/api/data/v9.2/workflows(${w.workflowid})?$select=name,xaml,modifiedon`).catch(() => null)
+        )
+      );
+      const WF_ASM_EXCLUDED = [
+        'msdyncrmWorkflowTools', 'LAT.WorkflowUtilities', 'Kaskela',
+        'Microsoft.', 'System.', 'mscorlib', 'msdyn_', 'Dynamics.',
+      ];
+      // assemblyName → [{ name, modifiedon }] of workflows that reference it
+      const asmToWfs = new Map();
+      xamlWfs.forEach((wfDetail, i) => {
+        if (!wfDetail || !wfDetail.xaml) return;
+        const refs = new Set();
+        for (const m of wfDetail.xaml.matchAll(/AssemblyQualifiedName="([^"]+)"/g)) {
+          const parts = m[1].split(',').map(p => p.trim());
+          if (parts.length >= 2) refs.add(parts[1]);
+        }
+        for (const m of wfDetail.xaml.matchAll(/;assembly=([A-Za-z][A-Za-z0-9._]+?)(?:,|\s|")/g)) {
+          refs.add(m[1].trim());
+        }
+        [...refs]
+          .filter(r => r && r.length > 2 && !WF_ASM_EXCLUDED.some(ex => r.startsWith(ex)))
+          .forEach(asmName => {
+            if (!asmToWfs.has(asmName)) asmToWfs.set(asmName, []);
+            asmToWfs.get(asmName).push({
+              name: wfDetail.name || activeWfs[i].name,
+              modifiedon: wfDetail.modifiedon || '',
+            });
+          });
+      });
+      const uniqueAsmNames = [...asmToWfs.keys()];
+      const asmDetailResults = await Promise.all(
+        uniqueAsmNames.map(n =>
+          api.rawGet(`/api/data/v9.2/pluginassemblies?$filter=name eq '${n}'&$select=name,version,pluginassemblyid,content&$top=1`).catch(() => null)
+        )
+      );
+      lines.push('');
+      lines.push(`--- WORKFLOW ASSEMBLIES (${uniqueAsmNames.length}) ---`);
+      uniqueAsmNames.forEach((asmName, i) => {
+        const rec = asmDetailResults[i] && (asmDetailResults[i].value || [])[0];
+        const ver = rec ? (rec.version || '') : '';
+        lines.push(`${asmName}${ver ? ' v' + ver : ''} | Hash: ${shortHash(rec ? rec.content : null)}`);
+        (asmToWfs.get(asmName) || []).forEach(wf => {
+          lines.push(`  Usado por: ${wf.name}`);
+        });
+      });
+
+      // REGLAS DE NEGOCIO
+      const brs = dedupByName((brRes && brRes.value) || []);
+      lines.push('');
+      lines.push(`--- REGLAS DE NEGOCIO (${brs.length}) ---`);
+      brs.forEach(w => lines.push(`${wfIcon(w.statecode)} ${w.name}`));
+
+      // ACCIONES
+      const acts = dedupByName((actionsRes && actionsRes.value) || []);
+      lines.push('');
+      lines.push(`--- ACCIONES (${acts.length}) ---`);
+      acts.forEach(w => lines.push(`${wfIcon(w.statecode)} ${w.name}`));
+
+      await navigator.clipboard.writeText(lines.join('\n'));
+      copyAllBtn.textContent = '✓ Copiado';
+    } catch (e) {
+      copyAllBtn.textContent = '⚠ Error';
+    }
+    setTimeout(() => { copyAllBtn.disabled = false; copyAllBtn.textContent = '📋 Copiar todo'; }, 2000);
+  });
+  content.appendChild(copyAllBtn);
+
+  // Forms table
+  const PANEL_FORM_TYPES = { 2: 'Principal', 6: 'Creación rápida', 7: 'Tarjeta', 1: 'Panel de actividades', 5: 'Móvil', 11: 'Diálogo' };
+  const panelForms = (result.forms || []).slice().sort((a, b) => {
+    if (a.type !== b.type) return a.type - b.type;
+    return (a.name || '').localeCompare(b.name || '');
+  });
+  if (panelForms.length) {
+    content.appendChild(h('span', { class: 'meta-section-title' }, `FORMULARIOS (${panelForms.length})`));
+    const fTable = h('table', { class: 'meta-table' });
+    fTable.appendChild(h('tr', {},
+      h('th', {}, 'Nombre'),
+      h('th', {}, 'Tipo'),
+      h('th', {}, ''),
+      h('th', {}, 'Modificado')
+    ));
+    panelForms.forEach(f => {
+      const typeName = PANEL_FORM_TYPES[f.type] || `Tipo ${f.type}`;
+      fTable.appendChild(h('tr', {},
+        h('td', {}, f.name || ''),
+        h('td', { style: 'color:#94a3b8;font-size:11px;' }, typeName),
+        h('td', { style: 'font-size:12px;' }, f.ismanaged === false ? '✅' : '🔒'),
+        h('td', { style: 'color:#94a3b8;font-size:11px;' }, (f.modifiedon || '').substring(0, 10))
+      ));
+    });
+    content.appendChild(fTable);
+  }
+
+  function buildMetaTable(attrList) {
+    const table = h('table', { class: 'meta-table' });
+    table.appendChild(h('tr', {},
+      h('th', {}, 'Nombre lógico'),
+      h('th', {}, 'Nombre visible'),
+      h('th', {}, 'Tipo'),
+      h('th', {}, 'Req'),
+      h('th', {}, 'Calc'),
+      h('th', {})
+    ));
+    attrList.forEach(a => {
+      const rawType = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '—');
+      const typeName = FIELD_TYPES[rawType] || rawType;
+      const reqLevel = (a.RequiredLevel && a.RequiredLevel.Value) ? a.RequiredLevel.Value : String(a.RequiredLevel || '—');
+      const isRequired = reqLevel === 'ApplicationRequired' || reqLevel === 'SystemRequired';
+      const reqDisplay = reqLevel === 'ApplicationRequired' ? 'Req' : reqLevel === 'SystemRequired' ? 'Sys' : '';
+      const sourceType = a.SourceType;
+      const calcDisplay = sourceType === 1 ? '📐' : sourceType === 2 ? '🔄' : '';
+      const displayName = (a.DisplayName && a.DisplayName.UserLocalizedLabel && a.DisplayName.UserLocalizedLabel.Label)
+        ? a.DisplayName.UserLocalizedLabel.Label : '';
+
+      // Option labels for state/status/picklist fields
+      let optStr = '';
+      if (a.LogicalName === 'statecode' && Object.keys(stateMap).length)
+        optStr = Object.entries(stateMap).map(([v,l]) => `${l}(${v})`).join(', ');
+      else if (a.LogicalName === 'statuscode' && Object.keys(statusMap).length)
+        optStr = Object.entries(statusMap).map(([v,l]) => describeStatusOption(v, l)).join(', ');
+      else if ((rawType === 'PicklistType' || rawType === 'MultiSelectPicklistType') && picklistOptions[a.LogicalName]) {
+        const opts = picklistOptions[a.LogicalName];
+        optStr = opts.slice(0, 5).map(o => {
+          const lbl = (o.Label && o.Label.UserLocalizedLabel && o.Label.UserLocalizedLabel.Label) || String(o.Value);
+          return `${lbl}(${o.Value})`;
+        }).join(', ') + (opts.length > 5 ? `, +${opts.length - 5}` : '');
+      }
+
+      const cpBtn = h('button', { class: 'form-info-btn', style: 'padding:1px 5px;font-size:10px;' }, '📋');
+      cpBtn.title = 'Copiar nombre lógico';
+      cpBtn.addEventListener('click', () => {
+        navigator.clipboard.writeText(a.LogicalName).catch(() => {});
+        cpBtn.textContent = '✓';
+        setTimeout(() => { cpBtn.textContent = '📋'; }, 900);
+      });
+
+      const typeCell = h('td', {});
+      typeCell.appendChild(document.createTextNode(typeName));
+      if (optStr) typeCell.appendChild(h('div', { style: 'font-size:10px;color:#94a3b8;margin-top:1px;' }, optStr));
+
+      table.appendChild(h('tr', {},
+        h('td', { class: a.IsCustomAttribute ? 'meta-custom' : '' }, a.LogicalName),
+        h('td', { style: 'color:#94a3b8;font-size:11px;' }, displayName),
+        typeCell,
+        h('td', { class: isRequired ? 'meta-required' : '', style: 'font-size:10px;' }, reqDisplay),
+        h('td', { style: 'font-size:12px;' }, calcDisplay),
+        h('td', {}, cpBtn)
+      ));
+    });
+    return table;
+  }
+
+  const customSection = h('div', {});
+  const systemSection = h('div', {});
+  content.appendChild(customSection);
+  content.appendChild(systemSection);
+
+  function renderSections(filter) {
+    const fl = filter.toLowerCase();
+    customSection.innerHTML = '';
+    const filteredCustom = fl ? customAttrs.filter(a =>
+      a.LogicalName.toLowerCase().includes(fl) ||
+      ((a.DisplayName && a.DisplayName.UserLocalizedLabel && a.DisplayName.UserLocalizedLabel.Label) || '').toLowerCase().includes(fl)
+    ) : customAttrs;
+    if (filteredCustom.length) {
+      customSection.appendChild(h('span', { class: 'meta-section-title' }, `CAMPOS CUSTOM (${filteredCustom.length})`));
+      customSection.appendChild(buildMetaTable(filteredCustom));
+    }
+    systemSection.innerHTML = '';
+    const filteredSystem = fl ? systemAttrs.filter(a => a.LogicalName.toLowerCase().includes(fl)) : systemAttrs;
+    if (filteredSystem.length) {
+      systemSection.appendChild(h('span', { class: 'meta-section-title' }, 'CAMPOS DEL SISTEMA'));
+      systemSection.appendChild(buildMetaTable(filteredSystem));
+    }
+    if (!filteredCustom.length && !filteredSystem.length) {
+      customSection.appendChild(h('div', { class: 'dep-empty' }, 'Sin resultados.'));
+    }
+  }
+
+  searchInput.addEventListener('input', () => renderSections(searchInput.value));
+  renderSections('');
+
+  panel.appendChild(content);
+  return panel;
+}
+
+function buildFormFeatureSection() {
+  const section = h('div', { class: 'feature-section' });
+
+  section.appendChild(buildCollapsibleSection('info', '📋 Info del Formulario', true, (c) => {
+    c.appendChild(buildFormInfoCard());
+  }));
+
+  section.appendChild(buildCollapsibleSection('inspectors', '🔍 Inspectores', true, (c) => {
+    c.appendChild(buildFieldInspectorFeature());
+    c.appendChild(buildUnlockFieldFeature());
+    c.appendChild(buildSubgridInspectorFeature());
+    c.appendChild(buildLogicalNameOverlayFeature());
+  }));
+
+  section.appendChild(buildCollapsibleSection('dependencies', '🔗 Dependencias', false, (c) => {
+    c.appendChild(buildFieldDependencyFeature());
+    c.appendChild(buildPluginChainFeature());
+  }));
+
+  section.appendChild(buildCollapsibleSection('utilities', '🛠 Utilidades', false, (c) => {
+    c.appendChild(buildBusinessRulesFeature());
+  }));
+
+  return section;
+}
