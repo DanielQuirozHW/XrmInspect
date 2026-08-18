@@ -150,6 +150,121 @@ function unlockField(fieldName) {
   }
 }
 
+// Scans the current form's controls to find every related table it actually
+// touches: lookup targets (getEntityTypes — handles polymorphic lookups) and
+// subgrid targets (getEntityName). Purely for a security-role checklist, so
+// it only reports what's really on the form, not the full relationship graph.
+function getRelatedTables() {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.ui) {
+      return { error: 'Xrm.Page is not ready. The form may still be loading — try again in a moment.' };
+    }
+    const lookups = [];
+    const subgrids = [];
+    Xrm.Page.ui.controls.forEach(ctrl => {
+      try {
+        const type = ctrl.getControlType ? ctrl.getControlType() : null;
+        const name = ctrl.getName ? ctrl.getName() : null;
+        if (type === 'lookup') {
+          let targets = [];
+          try { targets = ctrl.getEntityTypes ? ctrl.getEntityTypes() : []; } catch (_) {}
+          if (targets && targets.length) lookups.push({ field: name, targets });
+        } else if (type === 'subgrid') {
+          let targetEntity = null;
+          try { targetEntity = ctrl.getEntityName ? ctrl.getEntityName() : null; } catch (_) {}
+          if (targetEntity) subgrids.push({ field: name, targetEntity });
+        }
+      } catch (_) {}
+    });
+    return { lookups, subgrids };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+// Walks every control, tab and section on the current form and forces
+// setVisible(true) on any that report hidden — client-side only, same caveat
+// as unlockField: doesn't touch security or business rules that may re-hide
+// them on next run.
+function showAllHiddenFields() {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.ui) {
+      return { error: 'Xrm.Page is not ready. The form may still be loading — try again in a moment.' };
+    }
+    const fields = [];
+    Xrm.Page.ui.controls.forEach(control => {
+      try {
+        if (control.getVisible && control.setVisible && !control.getVisible()) {
+          control.setVisible(true);
+          fields.push(control.getName ? control.getName() : '(sin nombre)');
+        }
+      } catch (_) {}
+    });
+
+    const tabs = [];
+    const sections = [];
+    Xrm.Page.ui.tabs.forEach(tab => {
+      let tabName = null;
+      try { tabName = tab.getName ? tab.getName() : null; } catch (_) {}
+      try {
+        if (tab.getVisible && tab.setVisible && !tab.getVisible()) {
+          tab.setVisible(true);
+          tabs.push(tabName || '(sin nombre)');
+        }
+      } catch (_) {}
+      try {
+        tab.sections.forEach(sec => {
+          try {
+            if (sec.getVisible && sec.setVisible && !sec.getVisible()) {
+              sec.setVisible(true);
+              sections.push({ tab: tabName, name: sec.getName ? sec.getName() : '(sin nombre)' });
+            }
+          } catch (_) {}
+        });
+      } catch (_) {}
+    });
+
+    return { shown: fields.length + tabs.length + sections.length, fields, tabs, sections };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+// Reverts controls/tabs/sections previously forced visible by
+// showAllHiddenFields — sets setVisible(false) only on the given names, not
+// the whole form.
+function hideFields(payload) {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.ui) {
+      return { error: 'Xrm.Page is not ready. The form may still be loading — try again in a moment.' };
+    }
+    const { fields, tabs, sections } = payload || {};
+    let hidden = 0;
+    (fields || []).forEach(name => {
+      try {
+        const control = Xrm.Page.getControl(name);
+        if (control && control.setVisible) { control.setVisible(false); hidden++; }
+      } catch (_) {}
+    });
+    (tabs || []).forEach(name => {
+      try {
+        const tab = Xrm.Page.ui.tabs.get(name);
+        if (tab && tab.setVisible) { tab.setVisible(false); hidden++; }
+      } catch (_) {}
+    });
+    (sections || []).forEach(s => {
+      try {
+        const tab = Xrm.Page.ui.tabs.get(s.tab);
+        const sec = tab && tab.sections.get(s.name);
+        if (sec && sec.setVisible) { sec.setVisible(false); hidden++; }
+      } catch (_) {}
+    });
+    return { hidden };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
 function getSubgridInfo(subgridName) {
   try {
     if (typeof Xrm === 'undefined' || !Xrm.Page) return { error: 'Xrm.Page not available.' };
@@ -166,12 +281,64 @@ function getSubgridInfo(subgridName) {
       }
     } catch (_) {}
     const targetEntity = ctrl.getEntityName ? ctrl.getEntityName() : null;
+    let fetchXml = null;
+    try { fetchXml = ctrl.getFetchXml ? ctrl.getFetchXml() : null; } catch (_) {}
     return {
       logicalName: subgridName,
       targetEntity,
       viewId: viewId ? viewId.replace(/[{}]/g, '') : null,
       viewLabel,
+      fetchXml,
     };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+// Enumerate every attribute bound to the form's entity — logical name, current
+// value (formatted for lookups/optionsets/dates) and whether it's dirty since
+// load/save. Powers both the "Valores del Registro" dump and the "Sin guardar"
+// diagnostic (isDirty per-attribute is exactly what drives Dynamics' own
+// unsaved-changes indicator).
+function getAllFieldValues() {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.data || !Xrm.Page.data.entity) {
+      return { error: 'Xrm.Page is not ready. The form may still be loading — try again in a moment.' };
+    }
+    const fields = [];
+    Xrm.Page.data.entity.attributes.forEach(attr => {
+      let name = null;
+      try { name = attr.getName(); } catch (_) {}
+      if (!name) return;
+      let type = null;
+      try { type = attr.getAttributeType(); } catch (_) {}
+      let isDirty = false;
+      try { isDirty = attr.getIsDirty(); } catch (_) {}
+      let value = null;
+      try {
+        const raw = attr.getValue();
+        if (raw === null || raw === undefined) {
+          value = null;
+        } else if (type === 'lookup') {
+          value = raw.map(l => `${l.name || ''} [${l.entityType || ''}:${(l.id || '').replace(/[{}]/g, '')}]`).join('; ');
+        } else if (type === 'datetime') {
+          value = raw instanceof Date ? raw.toISOString() : String(raw);
+        } else if (type === 'optionset' || type === 'multiselectoptionset') {
+          let text = null;
+          try { text = attr.getText(); } catch (_) {}
+          value = Array.isArray(text) ? text.join(', ') : (text != null ? text : (Array.isArray(raw) ? raw.join(', ') : String(raw)));
+        } else {
+          value = String(raw);
+        }
+      } catch (e) {
+        value = '⚠ ' + e.message;
+      }
+      fields.push({ logicalName: name, type, value, isDirty });
+    });
+    fields.sort((a, b) => a.logicalName.localeCompare(b.logicalName));
+    let entityIsDirty = null;
+    try { entityIsDirty = Xrm.Page.data.entity.getIsDirty(); } catch (_) {}
+    return { fields, entityIsDirty };
   } catch (e) {
     return { error: e.message };
   }
@@ -243,6 +410,8 @@ function handleNavigationChange() {
   state.fieldResult = null;
   state.subgridResult = null;
   state.unlockResult = null;
+  state.showHiddenFieldsResult = null;
+  state.relatedTablesResult = null;
   state.fieldDepsResult = null;
   state.pluginChainResult = null;
   state.solutionInfo = null;
@@ -253,7 +422,11 @@ function handleNavigationChange() {
   state.workflowResult = null;
   state.formXmlResult = null;
   state.entityMetadataResult = null;
+  state.formSummaryResult = null;
   state.inlineFieldDeps = null;
+  state.fieldValuesResult = null;
+  state.unsavedDiffResult = null;
+  state.compareRecordsResult = null;
   // Injected overlay labels are gone after SPA DOM swap — clean our reference set
   removeLogicalNameLabels();
   tryResolveOrgUrl();
@@ -1152,7 +1325,13 @@ const state = {
   formInfoError: null,
   formXmlResult: null,
   entityMetadataResult: null,
+  formSummaryResult: null,  // "Resumen del Formulario" — { tabs, subgrids } parsed from FormXML
   inlineFieldDeps: null,
+  fieldValuesResult: null,   // "Ver Valores del Registro" — full attribute/value dump
+  unsavedDiffResult: null,   // "¿Por qué dice Sin guardar?" — dirty-field diagnostic
+  compareRecordsResult: null, // "Comparar Registros (DEV vs PROD)" — { entityName, fieldNames, records } | { error }
+  showHiddenFieldsResult: null, // "Mostrar Campos Ocultos" — { shown, fields } | { error }
+  relatedTablesResult: null, // "Tablas para Rol de Seguridad" — { lookups, subgrids } | { error }
   // Validaciones tab
   validationsEditingId: null,   // null=list | 'new' | <id>=editing
   validationsRunningId: null,   // null | 'all' | <id>
@@ -1170,6 +1349,7 @@ function h(tag, attrs, ...children) {
       if (k === 'class') el.className = v;
       else if (k === 'style') el.style.cssText = v;
       else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (typeof v === 'boolean') { if (v) el.setAttribute(k, ''); else el.removeAttribute(k); }
       else el.setAttribute(k, v);
     }
   }
@@ -1199,6 +1379,42 @@ function copyText(text, btn) {
     document.body.removeChild(ta);
     flash();
   });
+}
+
+// Pretty-print a minified XML string (FetchXML/LayoutXML come back from the
+// Web API as one line) — collapses any existing whitespace between tags
+// first so re-formatting is idempotent, then re-indents by nesting depth.
+function formatXml(xml) {
+  if (!xml) return xml;
+  try {
+    const PADDING = '  ';
+    const collapsed = xml.trim().replace(/>\s+</g, '><');
+    const withBreaks = collapsed.replace(/(>)(<)(\/*)/g, '$1\n$2$3');
+    let pad = 0;
+    return withBreaks.split('\n').map(node => {
+      let indent = 0;
+      if (/^<\/\w/.test(node)) {
+        if (pad !== 0) pad -= 1;
+      } else if (/^<\w[^>]*[^/]>.*$/.test(node) && !/<\/\w[^>]*>$/.test(node)) {
+        indent = 1;
+      }
+      const line = PADDING.repeat(pad) + node;
+      pad += indent;
+      return line;
+    }).join('\n');
+  } catch (_) {
+    return xml;
+  }
+}
+
+// Small "✕" pinned to a result panel's top-right corner, added unconditionally
+// before any loading/error/success branching so it's there in every state —
+// most of these panels previously only closed by scrolling back up and
+// re-clicking whatever button opened them, which wasn't obvious.
+function resultCloseButton(onClose) {
+  const btn = h('button', { class: 'results-close', title: 'Cerrar' }, '✕');
+  btn.addEventListener('click', onClose);
+  return h('div', { style: 'display:flex;justify-content:flex-end;margin:-4px -4px 6px 0;' }, btn);
 }
 
 function contextLabel(ctx) {
@@ -1373,8 +1589,17 @@ function createSidebar() {
 }
 
 function renderSidebar() {
+  // Every render rebuilds the DOM from scratch, so the scrollable .body is a
+  // brand-new element each time — its scrollTop defaults to 0 unless we carry
+  // the old one over, which used to yank the panel back to the top on every click.
+  const prevBody = shadowRoot.querySelector('.body');
+  const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
+
   while (shadowRoot.children.length > 1) shadowRoot.removeChild(shadowRoot.lastChild);
   shadowRoot.appendChild(buildPanel());
+
+  const nextBody = shadowRoot.querySelector('.body');
+  if (nextBody) nextBody.scrollTop = prevScrollTop;
 }
 
 function buildPanel() {
@@ -1583,14 +1808,26 @@ function toggleSidebar() {
   const fab    = document.getElementById('xrminspect-fab');
   const wrap   = document.getElementById('xrminspect-fab-wrap');
   const handle = document.getElementById('xrminspect-resize-handle');
-  // Re-show FAB wrapper if it was hidden via the ✕ button
-  if (wrap && wrap.style.display === 'none') {
-    wrap.style.display = '';
-    try { localStorage.removeItem('xrmInspectFabHidden'); } catch (_) {}
-  }
+
   state.sidebarOpen = !state.sidebarOpen;
   if (host) host.classList.toggle('open', state.sidebarOpen);
   if (fab)  fab.classList.toggle('open', state.sidebarOpen);
+
+  // The FAB sits bottom-right at max z-index (2147483647) so it floats above
+  // the Dynamics page — but the open sidebar docks against that same right
+  // edge (z-index 2147483645), so the FAB ends up stacked on top of whatever
+  // sidebar content happens to render in that corner, silently swallowing
+  // clicks meant for it. Hide it while the panel is open — the panel has its
+  // own close control — and restore it (clearing any manual ✕ hide) on close.
+  if (wrap) {
+    if (state.sidebarOpen) {
+      wrap.style.display = 'none';
+    } else {
+      wrap.style.display = '';
+      try { localStorage.removeItem('xrmInspectFabHidden'); } catch (_) {}
+    }
+  }
+
   if (handle) {
     handle.classList.toggle('visible', state.sidebarOpen);
     if (state.sidebarOpen && host) {

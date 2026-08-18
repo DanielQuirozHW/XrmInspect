@@ -429,6 +429,7 @@ async function loadMissingDeps() {
 
 function buildMissingDepsResult(result) {
   const panel = h('div', { class: 'result-panel visible' });
+  panel.appendChild(resultCloseButton(() => { state.missingDepsResult = null; renderSidebar(); }));
   if (result.defaultSolution){ panel.appendChild(buildDefaultSolutionWarning()); return panel; }
   if (result.error)          { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
 

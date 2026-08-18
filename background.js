@@ -101,12 +101,163 @@ function getSubgridInfo(subgridName) {
       }
     } catch (_) {}
     const targetEntity = ctrl.getEntityName ? ctrl.getEntityName() : null;
+    let fetchXml = null;
+    try { fetchXml = ctrl.getFetchXml ? ctrl.getFetchXml() : null; } catch (_) {}
     return {
       logicalName: subgridName,
       targetEntity,
       viewId: viewId ? viewId.replace(/[{}]/g, '') : null,
       viewLabel,
+      fetchXml,
     };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+function getAllFieldValues() {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.data || !Xrm.Page.data.entity) {
+      return { error: 'Xrm.Page no está listo. El formulario puede seguir cargando — intentá de nuevo en un momento.' };
+    }
+    const fields = [];
+    Xrm.Page.data.entity.attributes.forEach(attr => {
+      let name = null;
+      try { name = attr.getName(); } catch (_) {}
+      if (!name) return;
+      let type = null;
+      try { type = attr.getAttributeType(); } catch (_) {}
+      let isDirty = false;
+      try { isDirty = attr.getIsDirty(); } catch (_) {}
+      let value = null;
+      try {
+        const raw = attr.getValue();
+        if (raw === null || raw === undefined) {
+          value = null;
+        } else if (type === 'lookup') {
+          value = raw.map(l => `${l.name || ''} [${l.entityType || ''}:${(l.id || '').replace(/[{}]/g, '')}]`).join('; ');
+        } else if (type === 'datetime') {
+          value = raw instanceof Date ? raw.toISOString() : String(raw);
+        } else if (type === 'optionset' || type === 'multiselectoptionset') {
+          let text = null;
+          try { text = attr.getText(); } catch (_) {}
+          value = Array.isArray(text) ? text.join(', ') : (text != null ? text : (Array.isArray(raw) ? raw.join(', ') : String(raw)));
+        } else {
+          value = String(raw);
+        }
+      } catch (e) {
+        value = '⚠ ' + e.message;
+      }
+      fields.push({ logicalName: name, type, value, isDirty });
+    });
+    fields.sort((a, b) => a.logicalName.localeCompare(b.logicalName));
+    let entityIsDirty = null;
+    try { entityIsDirty = Xrm.Page.data.entity.getIsDirty(); } catch (_) {}
+    return { fields, entityIsDirty };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+function getRelatedTables() {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.ui) {
+      return { error: 'Xrm.Page no está listo. El formulario puede seguir cargando — intentá de nuevo en un momento.' };
+    }
+    const lookups = [];
+    const subgrids = [];
+    Xrm.Page.ui.controls.forEach(ctrl => {
+      try {
+        const type = ctrl.getControlType ? ctrl.getControlType() : null;
+        const name = ctrl.getName ? ctrl.getName() : null;
+        if (type === 'lookup') {
+          let targets = [];
+          try { targets = ctrl.getEntityTypes ? ctrl.getEntityTypes() : []; } catch (_) {}
+          if (targets && targets.length) lookups.push({ field: name, targets });
+        } else if (type === 'subgrid') {
+          let targetEntity = null;
+          try { targetEntity = ctrl.getEntityName ? ctrl.getEntityName() : null; } catch (_) {}
+          if (targetEntity) subgrids.push({ field: name, targetEntity });
+        }
+      } catch (_) {}
+    });
+    return { lookups, subgrids };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+function showAllHiddenFields() {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.ui) {
+      return { error: 'Xrm.Page no está listo. El formulario puede seguir cargando — intentá de nuevo en un momento.' };
+    }
+    const fields = [];
+    Xrm.Page.ui.controls.forEach(control => {
+      try {
+        if (control.getVisible && control.setVisible && !control.getVisible()) {
+          control.setVisible(true);
+          fields.push(control.getName ? control.getName() : '(sin nombre)');
+        }
+      } catch (_) {}
+    });
+
+    const tabs = [];
+    const sections = [];
+    Xrm.Page.ui.tabs.forEach(tab => {
+      let tabName = null;
+      try { tabName = tab.getName ? tab.getName() : null; } catch (_) {}
+      try {
+        if (tab.getVisible && tab.setVisible && !tab.getVisible()) {
+          tab.setVisible(true);
+          tabs.push(tabName || '(sin nombre)');
+        }
+      } catch (_) {}
+      try {
+        tab.sections.forEach(sec => {
+          try {
+            if (sec.getVisible && sec.setVisible && !sec.getVisible()) {
+              sec.setVisible(true);
+              sections.push({ tab: tabName, name: sec.getName ? sec.getName() : '(sin nombre)' });
+            }
+          } catch (_) {}
+        });
+      } catch (_) {}
+    });
+
+    return { shown: fields.length + tabs.length + sections.length, fields, tabs, sections };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+function hideFields(payload) {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page || !Xrm.Page.ui) {
+      return { error: 'Xrm.Page no está listo. El formulario puede seguir cargando — intentá de nuevo en un momento.' };
+    }
+    const { fields, tabs, sections } = payload || {};
+    let hidden = 0;
+    (fields || []).forEach(name => {
+      try {
+        const control = Xrm.Page.getControl(name);
+        if (control && control.setVisible) { control.setVisible(false); hidden++; }
+      } catch (_) {}
+    });
+    (tabs || []).forEach(name => {
+      try {
+        const tab = Xrm.Page.ui.tabs.get(name);
+        if (tab && tab.setVisible) { tab.setVisible(false); hidden++; }
+      } catch (_) {}
+    });
+    (sections || []).forEach(s => {
+      try {
+        const tab = Xrm.Page.ui.tabs.get(s.tab);
+        const sec = tab && tab.sections.get(s.name);
+        if (sec && sec.setVisible) { sec.setVisible(false); hidden++; }
+      } catch (_) {}
+    });
+    return { hidden };
   } catch (e) {
     return { error: e.message };
   }
@@ -140,8 +291,12 @@ const PAGE_FUNCTIONS = {
   getFormInfo,
   getFieldInfo,
   unlockField,
+  showAllHiddenFields,
+  hideFields,
+  getRelatedTables,
   getSubgridInfo,
   getFormControlNames,
+  getAllFieldValues,
   getClientUrl,
 };
 

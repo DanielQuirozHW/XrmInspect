@@ -2,20 +2,154 @@
 // Field inspector, unlock field, subgrid inspector, logical name overlay,
 // business rules, element detection helpers
 
-// ── Logical Name Overlay ─────────────────────────────────────────────────────
+// ── Tablas para Rol de Seguridad ─────────────────────────────────────────────
 
-// Remove all injected logical name badges from the real page DOM and undo
-// the temporary position:relative we added to their containers.
-function removeLogicalNameLabels() {
-  document.querySelectorAll('.xrm-ln-label').forEach(el => el.remove());
-  document.querySelectorAll('[data-xrm-ln-rel]').forEach(el => {
-    el.style.position = '';
-    el.removeAttribute('data-xrm-ln-rel');
+function buildRelatedTablesFeature() {
+  const c = h('div', {});
+  const noInfo = !state.formInfo;
+  const isLoading = state.relatedTablesResult && state.relatedTablesResult.loading;
+  const btn = h('button', { class: 'feature-btn', disabled: noInfo || isLoading });
+  btn.appendChild(h('span', { class: 'feature-icon' }, '🛡️'));
+  btn.appendChild(h('span', { class: 'feature-text' },
+    h('div', { class: 'feature-name' }, isLoading ? 'Buscando…' : 'Tablas para Rol de Seguridad'),
+    h('div', { class: 'feature-desc' }, 'Tablas custom (new_) relacionadas por lookup, subgrilla o relación 1:N / N:1 / N:N')
+  ));
+
+  if (noInfo) {
+    c.appendChild(btn);
+    c.appendChild(buildFormInfoRequiredNote());
+    return c;
+  }
+
+  btn.addEventListener('click', async () => {
+    if (isLoading) return;
+    if (state.relatedTablesResult) { state.relatedTablesResult = null; renderSidebar(); return; }
+    state.relatedTablesResult = { loading: true };
+    renderSidebar();
+
+    const formScan = await runInPageContext(getRelatedTables, []);
+    if (formScan.error) { state.relatedTablesResult = formScan; renderSidebar(); return; }
+
+    let oneToMany = [], manyToOne = [], manyToMany = [], relError = null;
+    try {
+      const meta = await window.XrmInspectAPI.getEntityRelationships(state.formInfo.entityName);
+      oneToMany = meta.OneToManyRelationships || [];
+      manyToOne = meta.ManyToOneRelationships || [];
+      manyToMany = meta.ManyToManyRelationships || [];
+    } catch (err) {
+      relError = err.message || String(err);
+    }
+
+    state.relatedTablesResult = { ...formScan, oneToMany, manyToOne, manyToMany, relError };
+    renderSidebar();
   });
+  c.appendChild(btn);
+  if (state.relatedTablesResult && !isLoading) c.appendChild(buildRelatedTablesResult(state.relatedTablesResult));
+  return c;
 }
 
-// Inject an absolute-positioned badge in the top-right corner of each field
-// container — does NOT insert inline elements that push layout content.
+function buildRelatedTablesResult(result) {
+  const panel = h('div', { class: 'result-panel visible border-purple' });
+  panel.appendChild(resultCloseButton(() => { state.relatedTablesResult = null; renderSidebar(); }));
+  if (result.error) { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  const selfEntity = state.formInfo ? state.formInfo.entityName : null;
+
+  // entity logical name → { lookup, subgrid, parent, child, manyToMany: Set(details) }
+  // Filtered to custom (new_) tables only — system tables aren't relevant to this checklist.
+  const map = new Map();
+  function addEntry(entity, kind, detail) {
+    if (!entity || entity === selfEntity) return;
+    if (!entity.startsWith('new_')) return;
+    if (!map.has(entity)) map.set(entity, { lookup: new Set(), subgrid: new Set(), parent: new Set(), child: new Set(), manyToMany: new Set() });
+    map.get(entity)[kind].add(detail);
+  }
+
+  (result.lookups || []).forEach(l => l.targets.forEach(t => addEntry(t, 'lookup', l.field)));
+  (result.subgrids || []).forEach(s => addEntry(s.targetEntity, 'subgrid', s.field));
+  (result.oneToMany || []).forEach(r => addEntry(r.ReferencingEntity, 'child', r.SchemaName || r.ReferencingAttribute));
+  (result.manyToOne || []).forEach(r => addEntry(r.ReferencedEntity, 'parent', r.SchemaName || r.ReferencingAttribute));
+  (result.manyToMany || []).forEach(r => {
+    const other = r.Entity1LogicalName === selfEntity ? r.Entity2LogicalName : r.Entity1LogicalName;
+    addEntry(other, 'manyToMany', r.SchemaName);
+  });
+
+  const entities = [...map.keys()].sort();
+
+  panel.appendChild(h('div', { class: 'result-title' }, `Tablas Custom Relacionadas (${entities.length})`));
+
+  if (result.relError) {
+    panel.appendChild(h('div', { class: 'warn-box' },
+      '⚠ No se pudo leer el metadata de relaciones (' + result.relError + ') — mostrando solo lo detectado en el formulario.'
+    ));
+  }
+
+  if (!entities.length) {
+    panel.appendChild(h('div', { class: 'dep-empty' }, 'No se detectaron tablas custom (new_) relacionadas.'));
+    return panel;
+  }
+
+  const copyAllBtn = h('button', { class: 'form-info-btn', style: 'margin-bottom:8px;' }, '📋 Copiar nombres de tabla');
+  copyAllBtn.addEventListener('click', () => copyText(entities.join('\n'), copyAllBtn));
+  panel.appendChild(copyAllBtn);
+
+  entities.forEach(entity => {
+    const info = map.get(entity);
+    const reasons = [];
+    if (info.lookup.size)     reasons.push(`🔗 Lookup: ${[...info.lookup].join(', ')}`);
+    if (info.subgrid.size)    reasons.push(`📋 Subgrilla: ${[...info.subgrid].join(', ')}`);
+    if (info.parent.size)     reasons.push(`⬆ N:1: ${[...info.parent].join(', ')}`);
+    if (info.child.size)      reasons.push(`⬇ 1:N: ${[...info.child].join(', ')}`);
+    if (info.manyToMany.size) reasons.push(`⇄ N:N: ${[...info.manyToMany].join(', ')}`);
+
+    const cpBtn = h('button', { class: 'subgrid-btn' }, 'Copiar');
+    cpBtn.addEventListener('click', () => copyText(entity, cpBtn));
+
+    panel.appendChild(h('div', { class: 'biz-rule-card' },
+      h('div', { class: 'biz-rule-header' },
+        h('span', { class: 'biz-rule-name', style: 'font-family:monospace;' }, entity),
+        cpBtn
+      ),
+      h('div', { class: 'biz-rule-meta' }, ...reasons.map(r => h('span', { class: 'step-tag' }, r)))
+    ));
+  });
+
+  panel.appendChild(h('div', { style: 'font-size:10px;color:#64748b;margin-top:6px;' },
+    '⚠ Solo lectura — aplicá los permisos manualmente en el Rol de Seguridad correspondiente.'
+  ));
+
+  return panel;
+}
+
+// ── Logical Name Overlay ─────────────────────────────────────────────────────
+
+// Remove all injected logical name badges (and their flex line-break spacers)
+// from the real page DOM.
+function removeLogicalNameLabels() {
+  document.querySelectorAll('.xrm-ln-label, .xrm-ln-break').forEach(el => el.remove());
+}
+
+// Inject a real, in-flow badge right under each field's label — not an
+// absolute overlay — so it reads like a permanent part of the form (chip
+// with the logical name, pushes the row height like Dynamics' own labels).
+//
+// Two separate layout problems, both handled here:
+// 1. WHERE it lands: appending to "the label's parent" (previous approach)
+//    assumed that parent contains ONLY the label. In grid-per-field layouts
+//    the label and the value control are siblings under that same parent, so
+//    appendChild put the badge AFTER the value too (label → value → badge).
+//    Inserting it as the label's next DOM sibling via insertAdjacentElement
+//    fixes this regardless of how that shared container is structured.
+// 2. HOW it wraps: if that shared container is a flex ROW (label + value, or
+//    label + required-asterisk, side by side), plain display:block on the
+//    badge does nothing — flex items ignore block formatting and just line
+//    up beside each other. Forcing flex-wrap on the row alone isn't enough
+//    either — the wrapped item still needs to be the one claiming the full
+//    line. Giving the BADGE itself flex-basis:100% did that but also forced
+//    it to stretch full-width regardless of how short its text was. Instead,
+//    a zero-size spacer between the label and the badge carries the
+//    flex-basis:100% (eating the rest of the line so the badge wraps), while
+//    the badge stays sized to its own content either way.
 async function applyLogicalNameOverlay() {
   removeLogicalNameLabels();
   if (!state.logicalNamesVisible || state.context !== 'form') return;
@@ -31,33 +165,57 @@ async function applyLogicalNameOverlay() {
     // Guard: don't double-inject
     if (container.querySelector('.xrm-ln-label[data-ctrl="' + name + '"]')) return;
 
-    // Make container a positioning context if it isn't already
-    if (window.getComputedStyle(container).position === 'static') {
-      container.style.position = 'relative';
-      container.setAttribute('data-xrm-ln-rel', '1');
-    }
+    const label = container.querySelector('label');
+    const row = label ? label.parentElement : null;
+    const isFlexRow = !!row && getComputedStyle(row).display.includes('flex');
+    if (isFlexRow) row.style.flexWrap = 'wrap';
 
     const badge = document.createElement('div');
     badge.className = 'xrm-ln-label';
     badge.setAttribute('data-ctrl', name);
     badge.textContent = name;
+    // Content-sized chip — max-width:100% instead of none so a very long
+    // logical name still clips to the column rather than overflowing the form.
     badge.style.cssText = [
-      'position:absolute', 'top:2px', 'right:4px', 'z-index:9999',
-      'background:rgba(99,102,241,0.15)', 'border:1px solid #6366f1',
-      'border-radius:3px', 'font-size:10px', 'font-family:monospace',
-      'color:#a5b4fc', 'padding:1px 4px', 'pointer-events:auto',
-      'cursor:pointer', 'white-space:nowrap', 'line-height:1.4',
+      'display:block', 'position:relative', 'z-index:1',
+      'margin:3px 0 2px', 'width:max-content', 'max-width:100%',
+      'box-sizing:border-box', 'overflow:hidden', 'text-overflow:ellipsis',
+      'background:#f0fdfa', 'border:1px solid #99f6e4', 'border-radius:999px',
+      'font-size:11px', 'font-weight:500',
+      "font-family:'Segoe UI',-apple-system,BlinkMacSystemFont,system-ui,sans-serif",
+      'letter-spacing:.15px',
+      'color:#0f766e', 'padding:2px 9px', 'cursor:pointer',
+      'white-space:nowrap', 'line-height:1.4',
+      'box-shadow:0 1px 2px rgba(15,118,110,0.08)',
+      'transition:background .12s ease',
     ].join(';');
+
+    badge.addEventListener('mouseenter', () => { badge.style.background = '#ccfbf1'; });
+    badge.addEventListener('mouseleave', () => { badge.style.background = '#f0fdfa'; });
 
     badge.addEventListener('click', e => {
       e.stopPropagation();
       navigator.clipboard.writeText(name).then(() => {
-        badge.textContent = '✓';
-        setTimeout(() => { badge.textContent = name; }, 1200);
+        const original = name;
+        badge.textContent = '✓ Copiado';
+        setTimeout(() => { badge.textContent = original; }, 1200);
       });
     });
 
-    container.appendChild(badge);
+    if (!label) { container.appendChild(badge); return; }
+
+    // Insert right after the label itself — not appended to the shared
+    // container — so it lands between the label and the value control
+    // regardless of what else is a sibling in that container.
+    if (isFlexRow) {
+      const breaker = document.createElement('span');
+      breaker.className = 'xrm-ln-break';
+      breaker.style.cssText = 'flex-basis:100%;width:0;height:0;overflow:hidden;';
+      label.insertAdjacentElement('afterend', breaker);
+      breaker.insertAdjacentElement('afterend', badge);
+    } else {
+      label.insertAdjacentElement('afterend', badge);
+    }
   });
 }
 
@@ -121,18 +279,24 @@ async function onFieldClick(e) {
   renderSidebar();
   state.fieldResult = await runInPageContext(getFieldInfo, [fieldName]);
   renderSidebar();
+
+  // Progressive enhancement — creation date comes from metadata (Web API), not
+  // Xrm.Page, and needs the entity name, so it's fetched separately and merged
+  // in once ready without blocking the rest of the field info.
+  if (!state.fieldResult.error && state.formInfo && state.formInfo.entityName && window.XrmInspectAPI) {
+    try {
+      const meta = await window.XrmInspectAPI.getAttributeMetadata(state.formInfo.entityName, fieldName);
+      if (meta && meta.CreatedOn && state.fieldResult && state.fieldResult.logicalName === fieldName) {
+        state.fieldResult = { ...state.fieldResult, createdOn: meta.CreatedOn };
+        renderSidebar();
+      }
+    } catch (_) {}
+  }
 }
 
 function buildFieldResult(result) {
-  const panel = h('div', { class: 'result-panel visible border-blue', style: 'position:relative;padding-top:30px;' });
-
-  // Fix 3 — Close button clears the result and re-renders
-  const closeBtn = h('button', {
-    style: 'position:absolute;top:6px;right:8px;background:#1e2235;border:1px solid #2d3142;color:#94a3b8;cursor:pointer;font-size:11px;padding:2px 8px;border-radius:4px;',
-    title: 'Cerrar',
-    onclick: () => { state.fieldResult = null; state.inlineFieldDeps = null; renderSidebar(); }
-  }, '✕ Cerrar');
-  panel.appendChild(closeBtn);
+  const panel = h('div', { class: 'result-panel visible border-blue' });
+  panel.appendChild(resultCloseButton(() => { state.fieldResult = null; state.inlineFieldDeps = null; renderSidebar(); }));
 
   if (result.loading) { panel.appendChild(spinner()); return panel; }
   if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
@@ -157,6 +321,7 @@ function buildFieldResult(result) {
   panel.appendChild(rRow('Nivel Requerido',result.requiredLevel));
   panel.appendChild(rRow('Valor Actual',   result.value));
   panel.appendChild(rRow('Deshabilitado',  result.isDisabled !== null ? String(result.isDisabled) : 'N/A'));
+  if (result.createdOn) panel.appendChild(rRow('Fecha de Creación', result.createdOn.slice(0, 10)));
 
   if (result.onChangeHandlers && result.onChangeHandlers.length) {
     panel.appendChild(h('div', { class: 'result-label', style: 'margin-top:8px' }, 'Manejadores OnChange'));
@@ -290,6 +455,67 @@ async function onUnlockClick(e) {
   renderSidebar();
 }
 
+// ── Mostrar Campos, Tabs y Secciones Ocultas ─────────────────────────────────
+
+function buildShowHiddenFieldsFeature() {
+  const c = h('div', {});
+  const result = state.showHiddenFieldsResult;
+  const isLoading = result && result.loading;
+  const isHiding = result && result.hiding;
+  const btn = h('button', { class: 'feature-btn' },
+    h('span', { class: 'feature-icon' }, '👁'),
+    h('span', { class: 'feature-text' },
+      h('div', { class: 'feature-name' }, isLoading ? 'Mostrando…' : 'Mostrar Campos, Tabs y Secciones Ocultas'),
+      h('div', { class: 'feature-desc' }, 'Fuerza visible=true en todo el formulario: campos, tabs y secciones')
+    )
+  );
+  if (isLoading || isHiding) btn.disabled = true;
+  btn.addEventListener('click', async () => {
+    if (state.showHiddenFieldsResult && (state.showHiddenFieldsResult.loading || state.showHiddenFieldsResult.hiding)) return;
+    state.showHiddenFieldsResult = { loading: true };
+    renderSidebar();
+    state.showHiddenFieldsResult = await runInPageContext(showAllHiddenFields, []);
+    renderSidebar();
+  });
+  c.appendChild(btn);
+  if (result && !isLoading) c.appendChild(buildShowHiddenFieldsResult(result));
+  return c;
+}
+
+function buildShowHiddenFieldsResult(result) {
+  if (result.error) return h('div', { class: 'error-box' }, '⚠ ' + result.error);
+  if (!result.shown) return h('div', { class: 'success-box' }, 'No había nada oculto.');
+
+  const fields = result.fields || [];
+  const tabs = result.tabs || [];
+  const sections = result.sections || [];
+  const parts = [];
+  if (fields.length) parts.push(`${fields.length} campo(s)`);
+  if (tabs.length) parts.push(`${tabs.length} tab(s)`);
+  if (sections.length) parts.push(`${sections.length} sección(es)`);
+
+  const box = h('div', { class: 'success-box' }, `✓ Ahora visible: ${parts.join(', ')}. `);
+  const copyBtn = h('button', { class: 'form-info-btn', style: 'margin-left:8px;' }, 'Copiar nombres');
+  copyBtn.addEventListener('click', () => {
+    const names = [...fields, ...tabs, ...sections.map(s => `${s.tab} > ${s.name}`)];
+    copyText(names.join('\n'), copyBtn);
+  });
+  box.appendChild(copyBtn);
+
+  const hideBtn = h('button', { class: 'form-info-btn', style: 'margin-left:8px;' }, result.hiding ? 'Ocultando…' : 'Ocultar de nuevo');
+  if (result.hiding) hideBtn.disabled = true;
+  hideBtn.addEventListener('click', async () => {
+    if (state.showHiddenFieldsResult.hiding) return;
+    state.showHiddenFieldsResult = Object.assign({}, result, { hiding: true });
+    renderSidebar();
+    const hideResult = await runInPageContext(hideFields, [{ fields, tabs, sections }]);
+    state.showHiddenFieldsResult = hideResult.error ? { error: hideResult.error } : null;
+    renderSidebar();
+  });
+  box.appendChild(hideBtn);
+  return box;
+}
+
 // ── Subgrid Inspector ────────────────────────────────────────────────────────
 
 function buildSubgridInspectorFeature() {
@@ -334,6 +560,7 @@ async function onSubgridClick(e) {
 
 function buildSubgridResult(result) {
   const panel = h('div', { class: 'result-panel visible border-teal' });
+  panel.appendChild(resultCloseButton(() => { state.subgridResult = null; renderSidebar(); }));
   if (result.loading) { panel.appendChild(spinner()); return panel; }
   if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
   panel.appendChild(h('div', { class: 'result-title' }, 'Inspector de Subgrilla'));
@@ -349,24 +576,26 @@ function buildSubgridResult(result) {
   panel.appendChild(rRow('ID de Vista',    result.viewId));
 
   const actions = h('div', { class: 'subgrid-actions' });
-  if (result.viewId) {
+  // /tools/vieweditor/viewManager.aspx is the retired classic web client
+  // page — same fix as "Editar Formulario": deep-link into the maker portal.
+  if (result.viewId && result.targetEntity && window.XrmInspectAPI) {
+    const api = window.XrmInspectAPI;
     const eb = h('button', { class: 'subgrid-btn' }, 'Editar Vista');
     eb.addEventListener('click', async () => {
-      const api = window.XrmInspectAPI;
-      const orgUrl2 = api ? api.getOrgUrl() : window.location.origin;
-      const vid = result.viewId;
-      let url = `${orgUrl2}/tools/vieweditor/viewManager.aspx?id=%7b${vid}%7d`;
-      if (result.targetEntity && api) {
-        try {
-          const meta = await api.getEntityMetadataId(result.targetEntity);
-          if (meta && meta.MetadataId) {
-            url = `${orgUrl2}/tools/vieweditor/viewManager.aspx?id=%7b${vid}%7d&entityId=%7b${meta.MetadataId}%7d`;
-          }
-        } catch (_) {}
-      }
-      window.open(url, '_blank');
+      eb.disabled = true; eb.textContent = '…';
+      try {
+        const [envId, solutionId] = await Promise.all([
+          api.getEnvironmentId(),
+          api.getDefaultSolutionId(),
+        ]);
+        if (!envId || !solutionId) throw new Error('Sin EnvironmentId/SolutionId');
+        window.open(`https://make.powerapps.com/e/${envId}/s/${solutionId}/entity/${result.targetEntity}/view/edit/${result.viewId}`, '_blank');
+      } catch (_) { eb.textContent = '⚠'; }
+      setTimeout(() => { eb.disabled = false; eb.textContent = 'Editar Vista'; }, 1500);
     });
     actions.appendChild(eb);
+  }
+  if (result.viewId) {
     const cb = h('button', { class: 'subgrid-btn' }, 'Copiar ID de Vista');
     cb.addEventListener('click', () => copyText(result.viewId, cb));
     actions.appendChild(cb);
@@ -376,6 +605,21 @@ function buildSubgridResult(result) {
     const n = result.logicalName || result._name;
     nb.addEventListener('click', () => copyText(n, nb));
     actions.appendChild(nb);
+  }
+  if (result.fetchXml) {
+    const fb = h('button', { class: 'subgrid-btn' }, 'Copiar FetchXML');
+    fb.addEventListener('click', () => copyText(formatXml(result.fetchXml), fb));
+    actions.appendChild(fb);
+    const fdb = h('button', { class: 'subgrid-btn' }, '⬇ Descargar FetchXML');
+    fdb.addEventListener('click', () => {
+      const blob = new Blob([formatXml(result.fetchXml)], { type: 'application/xml' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = (result.logicalName || result._name || 'subgrid').replace(/[^\w\s-]/g, '').trim() + '-fetchxml.xml';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    });
+    actions.appendChild(fdb);
   }
   panel.appendChild(actions);
   return panel;
@@ -416,12 +660,16 @@ function buildBusinessRulesFeature() {
     renderSidebar();
   });
   c.appendChild(btn);
-  if (state.businessRulesResult) c.appendChild(buildBusinessRulesResult(state.businessRulesResult));
+  if (state.businessRulesResult) c.appendChild(buildBusinessRulesResult(state.businessRulesResult, () => { state.businessRulesResult = null; renderSidebar(); }));
   return c;
 }
 
-function buildBusinessRulesResult(result) {
+// onClose is passed in — this panel is shared by two independent triggers
+// (the Utilidades feature and the Form Info "Reglas" shortcut), each backed
+// by its own state field, so the panel can't assume which one to clear.
+function buildBusinessRulesResult(result, onClose) {
   const panel = h('div', { class: 'result-panel visible border-purple' });
+  panel.appendChild(resultCloseButton(onClose));
   if (result.loading) { panel.appendChild(spinner(`Cargando reglas de negocio para "${result.entityName}"…`)); return panel; }
   if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
 
@@ -482,6 +730,195 @@ function buildLogicalNameOverlayFeature() {
   });
   c.appendChild(btn);
   return c;
+}
+
+// ── Ver Valores del Registro ─────────────────────────────────────────────────
+
+function buildFieldValuesFeature() {
+  const c = h('div', {});
+  const noInfo = !state.formInfo;
+  const btn = h('button', { class: 'feature-btn', disabled: noInfo });
+  btn.appendChild(h('span', { class: 'feature-icon' }, '📄'));
+  btn.appendChild(h('span', { class: 'feature-text' },
+    h('div', { class: 'feature-name' }, 'Ver Valores del Registro'),
+    h('div', { class: 'feature-desc' }, 'Nombre lógico y valor actual de todos los campos')
+  ));
+
+  if (noInfo) {
+    c.appendChild(btn);
+    c.appendChild(buildFormInfoRequiredNote());
+    return c;
+  }
+
+  btn.addEventListener('click', async () => {
+    if (state.fieldValuesResult && state.fieldValuesResult.loading) return;
+    if (state.fieldValuesResult) { state.fieldValuesResult = null; renderSidebar(); return; }
+    state.fieldValuesResult = { loading: true };
+    renderSidebar();
+    state.fieldValuesResult = await runInPageContext(getAllFieldValues, []);
+    renderSidebar();
+  });
+  c.appendChild(btn);
+  if (state.fieldValuesResult) c.appendChild(buildFieldValuesPanel(state.fieldValuesResult));
+  return c;
+}
+
+function buildFieldValuesPanel(result) {
+  const panel = h('div', { class: 'xml-panel' });
+  const closeBtn = h('button', { class: 'results-close', onclick: () => { state.fieldValuesResult = null; renderSidebar(); } }, '✕');
+  panel.appendChild(h('div', { class: 'xml-panel-bar' }, h('span', {}, '📄 Valores del Registro'), closeBtn));
+
+  if (result.loading) { panel.appendChild(h('div', { style: 'padding:10px;' }, spinner())); return panel; }
+  if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  const content = h('div', { style: 'padding:10px;' });
+
+  const dlBtn = h('button', { class: 'form-info-btn', style: 'margin-bottom:8px;' }, '⬇ Descargar JSON');
+  dlBtn.addEventListener('click', () => {
+    const json = JSON.stringify(result.fields, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (state.formInfo.entityName || 'registro') + '-valores.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  content.appendChild(dlBtn);
+
+  const copyAllBtn = h('button', { class: 'form-info-btn', style: 'margin:0 0 8px 6px;' }, '📋 Copiar todo');
+  copyAllBtn.addEventListener('click', () => {
+    const text = result.fields.map(f => `${f.logicalName} = ${f.value ?? '(vacío)'}`).join('\n');
+    copyText(text, copyAllBtn);
+  });
+  content.appendChild(copyAllBtn);
+
+  const searchInput = h('input', { class: 'meta-search', type: 'text', placeholder: '🔍 Buscar campo o valor…' });
+  content.appendChild(searchInput);
+
+  const tableWrap = h('div', {});
+  content.appendChild(tableWrap);
+
+  function renderTable(filter) {
+    tableWrap.innerHTML = '';
+    const fl = filter.toLowerCase();
+    const filtered = fl
+      ? result.fields.filter(f => f.logicalName.toLowerCase().includes(fl) || String(f.value || '').toLowerCase().includes(fl))
+      : result.fields;
+    const table = h('table', { class: 'meta-table' });
+    table.appendChild(h('tr', {}, h('th', {}, 'Nombre lógico'), h('th', {}, 'Valor'), h('th', {})));
+    filtered.forEach(f => {
+      const cpBtn = h('button', { class: 'form-info-btn', style: 'padding:1px 5px;font-size:10px;' }, '📋');
+      cpBtn.addEventListener('click', () => copyText(String(f.value ?? ''), cpBtn));
+      const valueCell = f.value == null
+        ? h('span', { style: 'color:#3d4462;font-style:italic;' }, '(vacío)')
+        : h('span', {}, f.value);
+      table.appendChild(h('tr', {},
+        h('td', { class: f.isDirty ? 'meta-required' : '' }, f.logicalName + (f.isDirty ? ' ✏️' : '')),
+        h('td', {}, valueCell),
+        h('td', {}, cpBtn)
+      ));
+    });
+    tableWrap.appendChild(table);
+    if (!filtered.length) tableWrap.appendChild(h('div', { class: 'dep-empty' }, 'Sin resultados.'));
+  }
+  searchInput.addEventListener('input', () => renderTable(searchInput.value));
+  renderTable('');
+
+  const dirtyCount = result.fields.filter(f => f.isDirty).length;
+  content.appendChild(h('div', { style: 'font-size:10px;color:#64748b;margin-top:6px;' },
+    `${result.fields.length} campos · ${dirtyCount} modificado(s) sin guardar (✏️)`
+  ));
+
+  panel.appendChild(content);
+  return panel;
+}
+
+// ── ¿Por qué dice "Sin guardar"? ──────────────────────────────────────────────
+
+function buildUnsavedDiffFeature() {
+  const c = h('div', {});
+  const noInfo = !state.formInfo;
+  const btn = h('button', { class: 'feature-btn', disabled: noInfo });
+  btn.appendChild(h('span', { class: 'feature-icon' }, '⚠️'));
+  btn.appendChild(h('span', { class: 'feature-text' },
+    h('div', { class: 'feature-name' }, '¿Por qué dice "Sin guardar"?'),
+    h('div', { class: 'feature-desc' }, 'Detecta qué campos cambiaron y no se guardaron')
+  ));
+
+  if (noInfo) {
+    c.appendChild(btn);
+    c.appendChild(buildFormInfoRequiredNote());
+    return c;
+  }
+
+  btn.addEventListener('click', async () => {
+    if (state.unsavedDiffResult && state.unsavedDiffResult.loading) return;
+    if (state.unsavedDiffResult) { state.unsavedDiffResult = null; renderSidebar(); return; }
+    state.unsavedDiffResult = { loading: true };
+    renderSidebar();
+    state.unsavedDiffResult = await runInPageContext(getAllFieldValues, []);
+    renderSidebar();
+  });
+  c.appendChild(btn);
+  if (state.unsavedDiffResult) c.appendChild(buildUnsavedDiffPanel(state.unsavedDiffResult));
+  return c;
+}
+
+function buildUnsavedDiffPanel(result) {
+  const panel = h('div', { class: 'xml-panel' });
+  const closeBtn = h('button', { class: 'results-close', onclick: () => { state.unsavedDiffResult = null; renderSidebar(); } }, '✕');
+  panel.appendChild(h('div', { class: 'xml-panel-bar' }, h('span', {}, '⚠️ Diagnóstico "Sin guardar"'), closeBtn));
+
+  if (result.loading) { panel.appendChild(h('div', { style: 'padding:10px;' }, spinner())); return panel; }
+  if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  const content = h('div', { style: 'padding:10px;' });
+  const dirtyFields = result.fields.filter(f => f.isDirty);
+
+  if (!result.entityIsDirty && !dirtyFields.length) {
+    content.appendChild(h('div', { class: 'success-box' }, '✓ El formulario no tiene cambios sin guardar.'));
+    panel.appendChild(content);
+    return panel;
+  }
+
+  if (result.entityIsDirty && !dirtyFields.length) {
+    content.appendChild(h('div', { class: 'warn-box' },
+      '⚠ El formulario está marcado como "Sin guardar" pero ningún campo individual aparece modificado. ' +
+      'Puede deberse a cambios en subgrillas, notas, archivos adjuntos o relaciones N:N, que no se reflejan como atributos del formulario.'
+    ));
+    panel.appendChild(content);
+    return panel;
+  }
+
+  content.appendChild(h('div', { class: 'warn-box' },
+    `⚠ ${dirtyFields.length} campo(s) modificado(s) desde que se cargó o guardó el formulario por última vez. ` +
+    'Esto es lo que dispara el indicador "Sin guardar" — revisá si algún script del onLoad está seteando estos valores sin guardarlos.'
+  ));
+
+  const copyAllBtn = h('button', { class: 'form-info-btn', style: 'margin:8px 0;' }, '📋 Copiar lista');
+  copyAllBtn.addEventListener('click', () => {
+    const text = dirtyFields.map(f => `${f.logicalName} = ${f.value ?? '(vacío)'}`).join('\n');
+    copyText(text, copyAllBtn);
+  });
+  content.appendChild(copyAllBtn);
+
+  dirtyFields.forEach(f => {
+    const cpBtn = h('button', { class: 'subgrid-btn' }, 'Copiar');
+    cpBtn.addEventListener('click', () => copyText(String(f.value ?? ''), cpBtn));
+    content.appendChild(h('div', { class: 'biz-rule-card' },
+      h('div', { class: 'biz-rule-header' },
+        h('span', { class: 'biz-rule-status draft' }, 'Modificado'),
+        cpBtn
+      ),
+      h('div', { class: 'biz-rule-name' }, f.logicalName),
+      h('div', { class: 'biz-rule-meta' },
+        h('span', { class: 'step-tag' }, f.value == null ? '(vacío)' : f.value)
+      )
+    ));
+  });
+
+  panel.appendChild(content);
+  return panel;
 }
 
 // ── Element detection helpers ─────────────────────────────────────────────────

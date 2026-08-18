@@ -97,6 +97,7 @@ async function onDepsFieldClick(e) {
 
 function buildFieldDepsResult(result) {
   const panel = h('div', { class: 'result-panel visible border-purple' });
+  panel.appendChild(resultCloseButton(() => { state.fieldDepsResult = null; renderSidebar(); }));
   if (result.loading) { panel.appendChild(spinner(`Buscando dependencias de "${result.fieldName}"…`)); return panel; }
   if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
 
@@ -268,6 +269,7 @@ function buildPluginChainFeature() {
 
 function buildPluginChainResult(result) {
   const panel = h('div', { class: 'result-panel visible border-orange' });
+  panel.appendChild(resultCloseButton(() => { state.pluginChainResult = null; renderSidebar(); }));
   if (result.loading) { panel.appendChild(spinner(`Cargando plugins para "${result.entityName}"…`)); return panel; }
   if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
 

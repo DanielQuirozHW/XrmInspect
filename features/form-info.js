@@ -1,21 +1,52 @@
 // XrmInspect — form-info.js
 // Form Info card, Entity Metadata panel, Form Feature section builder
 
+// Xrm.Page is deprecated and, during a SPA transition between two entity
+// forms, can keep resolving to the *previous* form for a short while — it
+// doesn't error, it just returns stale data. So we snapshot the nav key we
+// were called for and re-check it before AND after the page-context round
+// trip (a newer navigation supersedes us), and we cross-check the returned
+// entityName against the URL's etn, retrying a few times if Xrm.Page hasn't
+// caught up yet.
 function tryAutoLoadFormInfo(delay) {
   state.formInfoError = null;
-  setTimeout(async () => {
+  const navKeyAtCall = state.navKey;
+  const expectedEtn = new URLSearchParams(window.location.search).get('etn');
+
+  async function attempt(remainingRetries, wait) {
+    await new Promise(resolve => setTimeout(resolve, wait));
+    if (state.navKey !== navKeyAtCall) return;
+
     const r = await runInPageContext(getFormInfo, []);
+    if (state.navKey !== navKeyAtCall) return;
+
+    if (!r.error && expectedEtn && r.entityName && r.entityName !== expectedEtn && remainingRetries > 0) {
+      return attempt(remainingRetries - 1, 400);
+    }
+
     if (!r.error) { state.formInfo = r; state.formInfoError = null; }
     else { state.formInfoError = r.error; }
     renderSidebar();
-  }, delay || 300);
+  }
+
+  attempt(3, delay || 300);
 }
 
 function buildFormInfoCard() {
   const info = state.formInfo;
 
   if (!info) {
-    if (state.formInfoError) return h('div', { class: 'error-box', style: 'margin-bottom:8px;' }, '⚠ ' + state.formInfoError);
+    if (state.formInfoError) {
+      const box = h('div', { class: 'error-box', style: 'margin-bottom:8px;' }, '⚠ ' + state.formInfoError + ' ');
+      const retryBtn = h('button', { class: 'form-info-btn', style: 'margin-left:4px;' }, '↻ Reintentar');
+      retryBtn.addEventListener('click', () => {
+        state.formInfoError = null;
+        renderSidebar();
+        tryAutoLoadFormInfo(0);
+      });
+      box.appendChild(retryBtn);
+      return box;
+    }
     return h('div', { style: 'padding:4px 0 8px;' }, spinner('Cargando info del formulario…'));
   }
 
@@ -25,9 +56,19 @@ function buildFormInfoCard() {
   const card = h('div', { class: 'form-info-card' });
 
   // ── Header: entity name + open record ──────────────────────────────────
+  // Built from entityName/recordId rather than window.location.href — during
+  // SPA navigation Dynamics can update Xrm.Page before the address bar
+  // catches up (see comment atop tryAutoLoadFormInfo), so the visible URL can
+  // still point at a different record; opening it verbatim in a new tab was
+  // landing on a blank/new record — indistinguishable from hitting "Duplicar".
   const openRecordBtn = h('button', { class: 'form-info-entity-link' }, '↗');
   openRecordBtn.title = 'Abrir registro en nueva pestaña';
-  openRecordBtn.addEventListener('click', () => window.open(window.location.href, '_blank'));
+  openRecordBtn.addEventListener('click', () => {
+    const url = info.recordId
+      ? `${orgUrl}/main.aspx?pagetype=entityrecord&etn=${info.entityName}&id=${info.recordId}`
+      : window.location.href;
+    window.open(url, '_blank');
+  });
   card.appendChild(h('div', { class: 'form-info-entity-row' },
     h('span', { class: 'form-info-entity-name' }, info.entityName || '—'),
     openRecordBtn
@@ -60,9 +101,7 @@ function buildFormInfoCard() {
     btn.addEventListener('click', () => { const v = getValue(); if (v) copyText(v, btn); });
     return btn;
   }
-  copyActions.appendChild(qCopy('Copiar GUID',    () => info.recordId));
   copyActions.appendChild(qCopy('Copiar Entidad', () => info.entityName));
-  if (info.formId) copyActions.appendChild(qCopy('Copiar Form ID', () => info.formId));
   copyActions.appendChild(qCopy('Copiar URL',     () => window.location.href));
   card.appendChild(copyActions);
 
@@ -104,6 +143,23 @@ function buildFormInfoCard() {
       dlXmlBtn.disabled = false; dlXmlBtn.textContent = '⬇ XML';
     });
     toolActions.appendChild(dlXmlBtn);
+
+    // Resumen del Formulario (campos + vistas/subgrids + eventos JS + web resources)
+    const summaryBtn = h('button', { class: 'form-info-btn' }, '🧾 Resumen');
+    summaryBtn.title = 'Campos, vistas de subgrids, eventos JS y web resources del formulario';
+    summaryBtn.addEventListener('click', async () => {
+      if (state.formSummaryResult && state.formSummaryResult.loading) return;
+      if (state.formSummaryResult) { state.formSummaryResult = null; renderSidebar(); return; }
+      state.formSummaryResult = { loading: true, entityName: info.entityName, formName: info.formName };
+      renderSidebar();
+      try {
+        state.formSummaryResult = await loadFormSummary(info, api);
+      } catch (e) {
+        state.formSummaryResult = { entityName: info.entityName, formName: info.formName, error: e.message };
+      }
+      renderSidebar();
+    });
+    toolActions.appendChild(summaryBtn);
   }
 
   if (info.entityName && api) {
@@ -134,140 +190,417 @@ function buildFormInfoCard() {
     toolActions.appendChild(metaBtn);
   }
 
-  if (info.formId) {
+  if (info.formId && api) {
+    // main.aspx has no documented "formeditor" pagetype (only entityrecord and
+    // entitylist are supported) and the classic /tools/formEditor/ page was
+    // retired along with the rest of the legacy web client — both 404/error
+    // on modern UCI-only orgs. The maker portal's form editor is the only
+    // remaining route, and it's solution-scoped, hence the extra lookup.
     const editBtn = h('button', { class: 'form-info-btn' }, '✏️ Editar');
-    editBtn.addEventListener('click', () =>
-      window.open(`${orgUrl}/tools/formEditor/formEditor.aspx?formId=%7B${info.formId}%7D`, '_blank')
-    );
+    editBtn.addEventListener('click', async () => {
+      editBtn.disabled = true; editBtn.textContent = '…';
+      try {
+        const [envId, solutionId] = await Promise.all([
+          api.getEnvironmentId(),
+          api.getDefaultSolutionId(),
+        ]);
+        if (!envId || !solutionId) throw new Error('Sin EnvironmentId/SolutionId');
+        window.open(`https://make.powerapps.com/e/${envId}/s/${solutionId}/entity/${info.entityName}/form/edit/${info.formId}`, '_blank');
+      } catch (_) { editBtn.textContent = '⚠'; }
+      setTimeout(() => { editBtn.textContent = '✏️ Editar'; editBtn.disabled = false; }, 1500);
+    });
     toolActions.appendChild(editBtn);
   }
 
+  // Classic web client pages (tools/systemcustomization/...) were retired by
+  // Microsoft, so we resolve the Power Platform Environment ID and deep-link
+  // into the maker portal instead. The maker portal's /entities/{id} route
+  // takes the table's MetadataId GUID, not its logical name — passing the
+  // logical name resolves to a "Desconocido" (unknown) table page.
   const openEntityBtn = h('button', { class: 'form-info-btn' }, '🗂 Entidad');
   openEntityBtn.addEventListener('click', async () => {
     if (!api) return;
     openEntityBtn.disabled = true; openEntityBtn.textContent = '…';
     try {
-      const data = await api.getEntityMetadataId(info.entityName);
-      window.open(`${orgUrl}/tools/systemcustomization/entities/manageentity.aspx?appSolutionId=%7B00000001-0000-0000-0000-00000000000%7D&id=%7B${data.MetadataId}%7D`, '_blank');
+      const [envId, meta] = await Promise.all([
+        api.getEnvironmentId(),
+        api.getEntityMetadataId(info.entityName),
+      ]);
+      if (!envId || !meta || !meta.MetadataId) throw new Error('Sin EnvironmentId/MetadataId');
+      window.open(`https://make.powerapps.com/environments/${envId}/entities/${meta.MetadataId}`, '_blank');
     } catch (_) { openEntityBtn.textContent = '⚠'; }
     setTimeout(() => { openEntityBtn.textContent = '🗂 Entidad'; openEntityBtn.disabled = false; }, 1500);
   });
   toolActions.appendChild(openEntityBtn);
-
-  const bizRulesBtn = h('button', { class: 'form-info-btn' }, '📋 Reglas');
-  bizRulesBtn.addEventListener('click', () =>
-    window.open(`${orgUrl}/main.aspx?pagetype=entitylist&etn=workflow&viewid=%7b00000000-0000-0000-00AA-000010001003%7d&viewtype=1039&extraqs=primaryentitytypecode%3D${info.entityName}%26category%3D2`, '_blank')
-  );
-  toolActions.appendChild(bizRulesBtn);
-
-  if (info.formId && api) {
-    const formEventsBtn = h('button', { class: 'form-info-btn' }, '📋 Form Events');
-    formEventsBtn.addEventListener('click', async () => {
-      if (formEventsBtn.disabled) return;
-      formEventsBtn.disabled = true;
-      formEventsBtn.textContent = '⏳ Cargando…';
-      try {
-        const formData = await api.getSystemFormXml(info.formId);
-        if (!formData || !formData.formxml) throw new Error('Sin FormXML');
-
-        const doc = new DOMParser().parseFromString(formData.formxml, 'application/xml');
-
-        // Single pass over all events — split by presence of "attribute" attr
-        const formEvents = [], fieldEvents = [];
-        doc.querySelectorAll('events > event').forEach(ev => {
-          const evName   = ev.getAttribute('name') || '';
-          const fieldAttr = ev.getAttribute('attribute');
-          ev.querySelectorAll('Handler').forEach(hEl => {
-            const lib      = hEl.getAttribute('libraryName') || '';
-            const fn       = hEl.getAttribute('functionName') || '';
-            const disabled = hEl.getAttribute('enabled') === 'false';
-            if (fieldAttr != null) {
-              fieldEvents.push({ field: fieldAttr, type: evName, lib, fn, disabled });
-            } else {
-              formEvents.push({ type: evName, lib, fn, disabled });
-            }
-          });
-        });
-
-        // Collect unique library names, excluding system libs
-        const EXCLUDE = ['/_static/', 'ClientGlobalContext'];
-        const libNames = [...new Set(
-          [...formEvents, ...fieldEvents]
-            .map(e => e.lib)
-            .filter(l => l && !EXCLUDE.some(ex => l.includes(ex)))
-        )];
-
-        // Fetch all web resources in parallel
-        const wrMap = {};
-        await Promise.all(libNames.map(async libName => {
-          try {
-            const r = await api.rawGet(`/api/data/v9.2/webresourceset?$filter=name eq '${libName}'&$select=name,content&$top=1`);
-            if (r && r.value && r.value[0] && r.value[0].content) {
-              const bytes = Uint8Array.from(atob(r.value[0].content), c => c.charCodeAt(0));
-              wrMap[libName] = new TextDecoder('utf-8').decode(bytes);
-            }
-          } catch (_) {}
-        }));
-
-        // Build output
-        const lines = [];
-        lines.push('=== FORM EVENTS & WEB RESOURCES ===');
-        lines.push(`Form: ${info.formName || '—'}`);
-        lines.push(`Entity: ${info.entityName || '—'}`);
-        lines.push('');
-
-        lines.push('--- FORM EVENTS ---');
-        if (formEvents.length) {
-          const byType = {};
-          formEvents.forEach(e => { (byType[e.type] = byType[e.type] || []).push(e); });
-          Object.entries(byType).forEach(([type, evts], i) => {
-            if (i > 0) lines.push('');
-            lines.push(`${type}:`);
-            evts.forEach(e => lines.push(`  ${e.disabled ? '⛔' : '✅'} ${e.lib} → ${e.fn}`));
-          });
-        } else {
-          lines.push('(sin eventos)');
-        }
-        lines.push('');
-
-        lines.push('--- FIELD EVENTS ---');
-        if (fieldEvents.length) {
-          const byField = {};
-          fieldEvents.forEach(e => {
-            const key = `${e.field}\x00${e.type}`;
-            (byField[key] = byField[key] || { field: e.field, type: e.type, evts: [] }).evts.push(e);
-          });
-          Object.values(byField).forEach((group, i) => {
-            if (i > 0) lines.push('');
-            lines.push(`${group.field} (${group.type}):`);
-            group.evts.forEach(e => lines.push(`  ${e.disabled ? '⛔' : '✅'} ${e.lib} → ${e.fn}`));
-          });
-        } else {
-          lines.push('(sin eventos)');
-        }
-
-        libNames.forEach(libName => {
-          lines.push('');
-          lines.push(`--- WEB RESOURCE: ${libName} ---`);
-          lines.push(wrMap[libName] != null ? wrMap[libName] : '(no encontrado)');
-        });
-
-        await navigator.clipboard.writeText(lines.join('\n'));
-        formEventsBtn.textContent = '✓ Copiado';
-      } catch (_) {
-        formEventsBtn.textContent = '⚠ Error';
-      }
-      setTimeout(() => { formEventsBtn.disabled = false; formEventsBtn.textContent = '📋 Form Events'; }, 2000);
-    });
-    toolActions.appendChild(formEventsBtn);
-  }
 
   card.appendChild(toolActions);
 
   // ── Metadata panel ─────────────────────────────────────────────────────
   if (state.entityMetadataResult) card.appendChild(buildEntityMetadataPanel(state.entityMetadataResult));
 
+  // ── Form summary panel ──────────────────────────────────────────────────
+  if (state.formSummaryResult) card.appendChild(buildFormSummaryPanel(state.formSummaryResult));
+
   return card;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// RESUMEN DEL FORMULARIO — campos (por tab/sección) + vistas usadas en subgrids
+// ══════════════════════════════════════════════════════════════════════════════
+
+// Classic Sub-Grid control, plus the newer PCF-based Grid (Data Set) control that
+// UCI defaults to for subgrids created in more recent form-designer versions —
+// both render as subgrids but ship different classids.
+const SUBGRID_CLASSIDS = [
+  '{E7A81278-8635-4D1E-926A-F8FF6A10A2B0}',
+  '{9FDF5F91-88B1-47F4-AD53-C11EFC01A01D}',
+];
+
+// Parses FormXML into { tabs: [{name, visible, sections:[{name, fields:[{logicalName,label,locked}]}]}],
+// subgrids: [{id, label, targetEntity, viewId, relationshipName}] }
+function parseFormXmlSummary(formXml) {
+  const doc = new DOMParser().parseFromString(formXml, 'application/xml');
+  const tabs = [];
+  const subgrids = [];
+  const seenFields = new Set();
+
+  doc.querySelectorAll('form > tabs > tab').forEach(tabEl => {
+    const tabLabelEl = tabEl.querySelector(':scope > labels > label');
+    const tabName = (tabLabelEl && tabLabelEl.getAttribute('description')) || tabEl.getAttribute('name') || '(sin nombre)';
+    const tabVisible = tabEl.getAttribute('visible') !== 'false';
+    const sections = [];
+
+    tabEl.querySelectorAll('section').forEach(sectionEl => {
+      const secLabelEl = sectionEl.querySelector(':scope > labels > label');
+      const secName = (secLabelEl && secLabelEl.getAttribute('description')) || sectionEl.getAttribute('name') || '(sin nombre)';
+      const secVisible = sectionEl.getAttribute('visible') !== 'false';
+      const fields = [];
+
+      sectionEl.querySelectorAll(':scope > rows > row > cell').forEach(cellEl => {
+        const ctrl = cellEl.querySelector(':scope > control');
+        if (!ctrl) return;
+        const classid = (ctrl.getAttribute('classid') || '').toUpperCase();
+        const cellLabelEl = cellEl.querySelector(':scope > labels > label');
+
+        const params = {};
+        ctrl.querySelectorAll(':scope > parameters > *').forEach(p => { params[p.tagName] = (p.textContent || '').trim(); });
+        // Some grid variants (editable grid, custom PCF datasets) ship classids we
+        // don't have hardcoded — fall back to detecting the TargetEntityType/ViewId
+        // parameters that only ever appear on a subgrid control, never on a field.
+        const looksLikeSubgrid = SUBGRID_CLASSIDS.includes(classid) ||
+          (!ctrl.getAttribute('datafieldname') && (params.TargetEntityType || params.ViewId || params.DefaultViewId));
+
+        if (looksLikeSubgrid) {
+          const rawViewId = params.ViewId || params.DefaultViewId || '';
+          subgrids.push({
+            id: ctrl.getAttribute('id') || '(sin id)',
+            label: (cellLabelEl && cellLabelEl.getAttribute('description')) || ctrl.getAttribute('id') || 'Subgrid',
+            targetEntity: params.TargetEntityType || null,
+            viewId: rawViewId ? rawViewId.replace(/[{}]/g, '') : null,
+            relationshipName: params.RelationshipName || null,
+            tab: tabName,
+            section: secName,
+          });
+          return;
+        }
+
+        const dataField = ctrl.getAttribute('datafieldname');
+        if (!dataField || seenFields.has(dataField)) return;
+        seenFields.add(dataField);
+        fields.push({
+          logicalName: dataField,
+          label: (cellLabelEl && cellLabelEl.getAttribute('description')) || dataField,
+          locked: ctrl.getAttribute('disabled') === 'true',
+          visible: cellEl.getAttribute('visible') !== 'false',
+        });
+      });
+
+      if (fields.length) sections.push({ name: secName, visible: secVisible, fields });
+    });
+
+    if (sections.length) tabs.push({ name: tabName, visible: tabVisible, sections });
+  });
+
+  // Form/field JS event handlers (onLoad, onChange, etc.) live in a flat
+  // <events> list at the root — field-level ones carry an "attribute" attr.
+  const formEvents = [], fieldEvents = [];
+  doc.querySelectorAll('events > event').forEach(ev => {
+    const evName    = ev.getAttribute('name') || '';
+    const fieldAttr = ev.getAttribute('attribute');
+    ev.querySelectorAll('Handler').forEach(hEl => {
+      const lib      = hEl.getAttribute('libraryName') || '';
+      const fn       = hEl.getAttribute('functionName') || '';
+      const disabled = hEl.getAttribute('enabled') === 'false';
+      if (fieldAttr != null) fieldEvents.push({ field: fieldAttr, type: evName, lib, fn, disabled });
+      else formEvents.push({ type: evName, lib, fn, disabled });
+    });
+  });
+
+  return { tabs, subgrids, formEvents, fieldEvents };
+}
+
+// Extracts the ordered column (field) names shown in a view from its LayoutXML.
+function parseLayoutColumns(layoutXml) {
+  if (!layoutXml) return [];
+  try {
+    const doc = new DOMParser().parseFromString(layoutXml, 'application/xml');
+    return Array.from(doc.querySelectorAll('row > cell'))
+      .map(c => c.getAttribute('name'))
+      .filter(Boolean);
+  } catch (_) {
+    return [];
+  }
+}
+
+// Resolves a subgrid's RelationshipName against the parent entity's relationship
+// graph so we can say *which field* links the child records back to this form.
+function resolveSubgridRelationship(relData, entityName, relationshipName) {
+  if (!relData || !relationshipName) return null;
+  const oneToMany = (relData.OneToManyRelationships || []).find(r => r.SchemaName === relationshipName);
+  if (oneToMany) return { type: '1:N', field: oneToMany.ReferencingAttribute, relatedEntity: oneToMany.ReferencingEntity };
+  const manyToOne = (relData.ManyToOneRelationships || []).find(r => r.SchemaName === relationshipName);
+  if (manyToOne) return { type: 'N:1', field: manyToOne.ReferencingAttribute, relatedEntity: manyToOne.ReferencedEntity };
+  const manyToMany = (relData.ManyToManyRelationships || []).find(r => r.SchemaName === relationshipName);
+  if (manyToMany) {
+    const relatedEntity = manyToMany.Entity1LogicalName === entityName ? manyToMany.Entity2LogicalName : manyToMany.Entity1LogicalName;
+    return { type: 'N:N', relatedEntity };
+  }
+  return null;
+}
+
+function isLookupAttr(a) {
+  if (!a) return false;
+  const t = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '');
+  return t === 'LookupType' || t === 'OwnerType' || t === 'CustomerType';
+}
+
+async function loadFormSummary(info, api) {
+  const formData = await api.getSystemFormXml(info.formId);
+  if (!formData || !formData.formxml) throw new Error('No se pudo obtener el FormXML.');
+
+  const parsed = parseFormXmlSummary(formData.formxml);
+
+  const needsRelData = parsed.subgrids.some(sg => sg.relationshipName);
+  const [relData, attrsData] = await Promise.all([
+    needsRelData ? api.getEntityRelationships(info.entityName).catch(() => null) : Promise.resolve(null),
+    api.getEntityAttributes(info.entityName).catch(() => null),
+  ]);
+
+  const attrMap = new Map(((attrsData && attrsData.value) || []).map(a => [a.LogicalName, a]));
+  parsed.tabs.forEach(tab => tab.sections.forEach(sec => sec.fields.forEach(f => {
+    const a = attrMap.get(f.logicalName);
+    if (isLookupAttr(a) && a.SchemaName) f.schemaName = a.SchemaName;
+  })));
+
+  const subgrids = await Promise.all(parsed.subgrids.map(async sg => {
+    const relationshipInfo = resolveSubgridRelationship(relData, info.entityName, sg.relationshipName);
+    let viewName = null, columns = [];
+    if (sg.viewId) {
+      try {
+        const v = await api.getSavedQuery(sg.viewId);
+        viewName = v.name || null;
+        columns = parseLayoutColumns(v.layoutxml);
+      } catch (_) {}
+    }
+    // Live FetchXML actually run by the grid control — same call "Inspeccionar
+    // Subgrilla" uses, only reachable through the page context (not the Web API).
+    let fetchXml = null;
+    if (sg.id && sg.id !== '(sin id)') {
+      try {
+        const live = await runInPageContext(getSubgridInfo, [sg.id]);
+        if (live && !live.error) fetchXml = live.fetchXml || null;
+      } catch (_) {}
+    }
+    return { ...sg, relationshipInfo, viewName, columns, fetchXml };
+  }));
+
+  // Web resource JS behind the form/field events, excluding platform system libs.
+  const EXCLUDE_LIBS = ['/_static/', 'ClientGlobalContext'];
+  const libNames = [...new Set(
+    [...parsed.formEvents, ...parsed.fieldEvents]
+      .map(e => e.lib)
+      .filter(l => l && !EXCLUDE_LIBS.some(ex => l.includes(ex)))
+  )];
+  const webResources = {};
+  await Promise.all(libNames.map(async libName => {
+    try {
+      const r = await api.rawGet(`/api/data/v9.2/webresourceset?$filter=name eq '${libName}'&$select=name,content&$top=1`);
+      if (r && r.value && r.value[0] && r.value[0].content) {
+        const bytes = Uint8Array.from(atob(r.value[0].content), c => c.charCodeAt(0));
+        webResources[libName] = new TextDecoder('utf-8').decode(bytes);
+      }
+    } catch (_) {}
+  }));
+
+  return {
+    entityName: info.entityName,
+    formName: info.formName,
+    tabs: parsed.tabs,
+    subgrids,
+    formEvents: parsed.formEvents,
+    fieldEvents: parsed.fieldEvents,
+    webResources,
+  };
+}
+
+function buildFormSummaryText(result) {
+  const lines = [];
+  lines.push(`=== FORMULARIO: ${result.formName || '—'} (${result.entityName}) ===`);
+  lines.push('');
+
+  const totalFields = result.tabs.reduce((n, t) => n + t.sections.reduce((m, s) => m + s.fields.length, 0), 0);
+  lines.push(`--- CAMPOS (${totalFields}) ---`);
+  result.tabs.forEach(tab => {
+    lines.push(`📁 ${tab.name}${tab.visible ? '' : ' (oculta)'}`);
+    tab.sections.forEach(sec => {
+      lines.push(`  📂 ${sec.name}${sec.visible ? '' : ' (oculta)'}`);
+      sec.fields.forEach(f => {
+        const label = f.label && f.label !== f.logicalName ? ` (${f.label})` : '';
+        const schema = f.schemaName ? ` [Schema: ${f.schemaName}]` : '';
+        const flags = [!f.visible ? 'oculto' : null, f.locked ? 'bloqueado' : null].filter(Boolean);
+        lines.push(`    - ${f.logicalName}${label}${schema}${flags.length ? ' [' + flags.join(', ') + ']' : ''}`);
+      });
+    });
+  });
+
+  lines.push('');
+  lines.push(`--- VISTAS / GRILLAS (${result.subgrids.length}) ---`);
+  if (!result.subgrids.length) {
+    lines.push('(sin subgrids en este formulario)');
+  }
+  result.subgrids.forEach(sg => {
+    lines.push(`🔲 ${sg.label} — Entidad: ${sg.targetEntity || '—'}`);
+    lines.push(`  Tab: ${sg.tab}${sg.section ? ' / ' + sg.section : ''}`);
+    if (sg.viewName) lines.push(`  Vista: "${sg.viewName}"`);
+    if (sg.relationshipInfo) {
+      const ri = sg.relationshipInfo;
+      if (ri.field) lines.push(`  Relación (${ri.type}): trae registros de ${ri.relatedEntity} vinculados por el campo "${ri.field}"`);
+      else lines.push(`  Relación (${ri.type}): vinculada a ${ri.relatedEntity}`);
+    } else if (sg.relationshipName) {
+      lines.push(`  Relación: ${sg.relationshipName} (no se pudo resolver el campo)`);
+    }
+    lines.push(`  Columnas mostradas: ${sg.columns.length ? sg.columns.join(', ') : '—'}`);
+    if (sg.fetchXml) {
+      lines.push('  FetchXML:');
+      lines.push(formatXml(sg.fetchXml).split('\n').map(l => '    ' + l).join('\n'));
+    }
+    lines.push('');
+  });
+
+  lines.push(`--- FORM EVENTS (${result.formEvents.length}) ---`);
+  if (result.formEvents.length) {
+    const byType = {};
+    result.formEvents.forEach(e => { (byType[e.type] = byType[e.type] || []).push(e); });
+    Object.entries(byType).forEach(([type, evts], i) => {
+      if (i > 0) lines.push('');
+      lines.push(`${type}:`);
+      evts.forEach(e => lines.push(`  ${e.disabled ? '⛔' : '✅'} ${e.lib} → ${e.fn}`));
+    });
+  } else {
+    lines.push('(sin eventos)');
+  }
+  lines.push('');
+
+  lines.push(`--- FIELD EVENTS (${result.fieldEvents.length}) ---`);
+  if (result.fieldEvents.length) {
+    const byField = {};
+    result.fieldEvents.forEach(e => {
+      const key = `${e.field}\x00${e.type}`;
+      (byField[key] = byField[key] || { field: e.field, type: e.type, evts: [] }).evts.push(e);
+    });
+    Object.values(byField).forEach((group, i) => {
+      if (i > 0) lines.push('');
+      lines.push(`${group.field} (${group.type}):`);
+      group.evts.forEach(e => lines.push(`  ${e.disabled ? '⛔' : '✅'} ${e.lib} → ${e.fn}`));
+    });
+  } else {
+    lines.push('(sin eventos)');
+  }
+
+  const libNames = Object.keys(result.webResources || {});
+  if (libNames.length) {
+    libNames.forEach(libName => {
+      lines.push('');
+      lines.push(`--- WEB RESOURCE: ${libName} ---`);
+      lines.push(result.webResources[libName]);
+    });
+  }
+
+  return lines.join('\n');
+}
+
+function buildFormSummaryPanel(result) {
+  const panel = h('div', { class: 'xml-panel' });
+  const closeBtn = h('button', { class: 'results-close', onclick: () => { state.formSummaryResult = null; renderSidebar(); } }, '✕');
+  panel.appendChild(h('div', { class: 'xml-panel-bar' }, h('span', {}, '🧾 Resumen del Formulario'), closeBtn));
+
+  if (result.loading) { panel.appendChild(h('div', { style: 'padding:10px;' }, spinner('Analizando FormXML…'))); return panel; }
+  if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  const content = h('div', { style: 'padding:10px;' });
+
+  const text = buildFormSummaryText(result);
+  const actions = h('div', { class: 'subgrid-actions', style: 'flex-wrap:wrap;margin-bottom:8px;' });
+  const copyBtn = h('button', { class: 'subgrid-btn' }, '📋 Copiar todo');
+  copyBtn.addEventListener('click', () => copyText(text, copyBtn));
+  actions.appendChild(copyBtn);
+  const dlBtn = h('button', { class: 'subgrid-btn' }, '⬇ Descargar .txt');
+  dlBtn.addEventListener('click', () => {
+    const blob = new Blob([text], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (result.formName || 'form').replace(/[^\w\s-]/g, '').trim() + '-resumen.txt';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  actions.appendChild(dlBtn);
+  content.appendChild(actions);
+
+  const totalFields = result.tabs.reduce((n, t) => n + t.sections.reduce((m, s) => m + s.fields.length, 0), 0);
+  content.appendChild(h('span', { class: 'meta-section-title' }, `CAMPOS (${totalFields})`));
+  result.tabs.forEach(tab => {
+    content.appendChild(h('div', { style: 'font-size:12px;font-weight:600;color:#93c5fd;margin:8px 0 2px;' },
+      `📁 ${tab.name}${tab.visible ? '' : ' (oculta)'}`));
+    tab.sections.forEach(sec => {
+      content.appendChild(h('div', { style: 'font-size:11px;font-weight:600;color:#94a3b8;margin:4px 0 2px 10px;' },
+        `📂 ${sec.name}${sec.visible ? '' : ' (oculta)'}`));
+      const list = h('div', { style: 'margin-left:20px;display:flex;flex-direction:column;gap:2px;' });
+      sec.fields.forEach(f => {
+        const label = f.label && f.label !== f.logicalName ? ` — ${f.label}` : '';
+        const schema = f.schemaName ? ` [Schema: ${f.schemaName}]` : '';
+        const flags = [!f.visible ? '👁️‍🗨️ oculto' : null, f.locked ? '🔒 bloqueado' : null].filter(Boolean);
+        list.appendChild(h('div', { style: 'font-size:11px;color:#e2e8f0;font-family:monospace;' },
+          `${f.logicalName}${label}${schema}${flags.length ? '  [' + flags.join(', ') + ']' : ''}`));
+      });
+      content.appendChild(list);
+    });
+  });
+
+  content.appendChild(h('span', { class: 'meta-section-title', style: 'margin-top:12px;display:block;' }, `VISTAS / GRILLAS (${result.subgrids.length})`));
+  if (!result.subgrids.length) {
+    content.appendChild(h('div', { class: 'dep-empty' }, 'Este formulario no tiene subgrids.'));
+  }
+  result.subgrids.forEach(sg => {
+    const card = h('div', { class: 'biz-rule-card' });
+    card.appendChild(h('div', { class: 'biz-rule-name' }, `🔲 ${sg.label} — ${sg.targetEntity || '—'}`));
+    card.appendChild(h('div', { style: 'font-size:11px;color:#64748b;margin-top:2px;' }, `📁 ${sg.tab}${sg.section ? ' / ' + sg.section : ''}`));
+    if (sg.viewName) card.appendChild(h('div', { style: 'font-size:11px;color:#94a3b8;margin-top:2px;' }, `Vista: "${sg.viewName}"`));
+    if (sg.relationshipInfo) {
+      const ri = sg.relationshipInfo;
+      const relText = ri.field
+        ? `Relación (${ri.type}): trae registros de ${ri.relatedEntity} vinculados por el campo "${ri.field}"`
+        : `Relación (${ri.type}): vinculada a ${ri.relatedEntity}`;
+      card.appendChild(h('div', { style: 'font-size:11px;color:#94a3b8;margin-top:2px;' }, relText));
+    } else if (sg.relationshipName) {
+      card.appendChild(h('div', { style: 'font-size:11px;color:#fb923c;margin-top:2px;' }, `Relación: ${sg.relationshipName} (no resuelta)`));
+    }
+    card.appendChild(h('div', { style: 'font-size:11px;color:#94a3b8;margin-top:2px;' },
+      `Columnas: ${sg.columns.length ? sg.columns.join(', ') : '—'}`));
+    content.appendChild(card);
+  });
+
+  panel.appendChild(content);
+  return panel;
 }
 
 function buildEntityMetadataPanel(result) {
@@ -455,6 +788,7 @@ function buildEntityMetadataPanel(result) {
         if (rawType === 'LookupType' || rawType === 'OwnerType' || rawType === 'CustomerType') {
           const targets = (d.Targets || []).join(', ');
           if (targets) typeDesc += ' → ' + targets;
+          if (d.SchemaName) typeDesc += ` [Schema: ${d.SchemaName}]`;
         } else if (rawType === 'PicklistType' || rawType === 'MultiSelectPicklistType') {
           const opts = picklistOptions[a.LogicalName] || [];
           if (opts.length) {
@@ -700,6 +1034,7 @@ function buildEntityMetadataPanel(result) {
       h('th', {}, 'Tipo'),
       h('th', {}, 'Req'),
       h('th', {}, 'Calc'),
+      h('th', {}, 'Creado'),
       h('th', {})
     ));
     attrList.forEach(a => {
@@ -739,12 +1074,15 @@ function buildEntityMetadataPanel(result) {
       typeCell.appendChild(document.createTextNode(typeName));
       if (optStr) typeCell.appendChild(h('div', { style: 'font-size:10px;color:#94a3b8;margin-top:1px;' }, optStr));
 
+      const createdStr = a.CreatedOn ? a.CreatedOn.slice(0, 10) : '—';
+
       table.appendChild(h('tr', {},
         h('td', { class: a.IsCustomAttribute ? 'meta-custom' : '' }, a.LogicalName),
         h('td', { style: 'color:#94a3b8;font-size:11px;' }, displayName),
         typeCell,
         h('td', { class: isRequired ? 'meta-required' : '', style: 'font-size:10px;' }, reqDisplay),
         h('td', { style: 'font-size:12px;' }, calcDisplay),
+        h('td', { style: 'font-size:10px;color:#94a3b8;white-space:nowrap;' }, createdStr),
         h('td', {}, cpBtn)
       ));
     });
@@ -795,8 +1133,14 @@ function buildFormFeatureSection() {
   section.appendChild(buildCollapsibleSection('inspectors', '🔍 Inspectores', true, (c) => {
     c.appendChild(buildFieldInspectorFeature());
     c.appendChild(buildUnlockFieldFeature());
+    c.appendChild(buildShowHiddenFieldsFeature());
     c.appendChild(buildSubgridInspectorFeature());
     c.appendChild(buildLogicalNameOverlayFeature());
+  }));
+
+  section.appendChild(buildCollapsibleSection('recordData', '📄 Datos del Registro', true, (c) => {
+    c.appendChild(buildFieldValuesFeature());
+    c.appendChild(buildUnsavedDiffFeature());
   }));
 
   section.appendChild(buildCollapsibleSection('dependencies', '🔗 Dependencias', false, (c) => {
@@ -806,6 +1150,7 @@ function buildFormFeatureSection() {
 
   section.appendChild(buildCollapsibleSection('utilities', '🛠 Utilidades', false, (c) => {
     c.appendChild(buildBusinessRulesFeature());
+    c.appendChild(buildRelatedTablesFeature());
   }));
 
   return section;

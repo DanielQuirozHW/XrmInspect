@@ -1,6 +1,3 @@
-// XrmInspect — workflow-tools.js
-// Workflow context section: XAML copy/download for classic processes
-
 function buildWorkflowSection() {
   const section = h('div', { class: 'feature-section' });
   const params = new URLSearchParams(window.location.search);
@@ -48,6 +45,7 @@ function buildWorkflowToolsFeature(workflowId) {
 
 function buildWorkflowResult(result) {
   const panel = h('div', { class: 'result-panel visible border-orange' });
+  panel.appendChild(resultCloseButton(() => { state.workflowResult = null; renderSidebar(); }));
   if (result.loading) { panel.appendChild(spinner('Cargando XAML del workflow…')); return panel; }
   if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
 

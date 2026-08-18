@@ -95,6 +95,7 @@ async function loadSolutionComponents() {
 
 function buildSolutionCompsResult(result) {
   const panel = h('div', { class: 'result-panel visible' });
+  panel.appendChild(resultCloseButton(() => { state.solutionCompsResult = null; renderSidebar(); }));
   if (result.loading)        { panel.appendChild(spinner('Cargando componentes de solución…')); return panel; }
   if (result.defaultSolution){ panel.appendChild(buildDefaultSolutionWarning()); return panel; }
   if (result.error)          { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }

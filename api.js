@@ -56,7 +56,7 @@
 
   // Step 1 — get the attribute's MetadataId
   async function getAttributeMetadata(entityName, fieldName) {
-    const path = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes(LogicalName='${fieldName}')?$select=MetadataId,LogicalName,DisplayName,AttributeTypeName`;
+    const path = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes(LogicalName='${fieldName}')?$select=MetadataId,LogicalName,DisplayName,AttributeTypeName,CreatedOn,ModifiedOn`;
     return apiGet(path);
   }
 
@@ -164,15 +164,17 @@
 
   // Fetch all attribute metadata for an entity
   async function getEntityAttributes(entityName) {
-    const url = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes?$select=LogicalName,DisplayName,AttributeTypeName,RequiredLevel,IsValidForCreate,IsValidForUpdate,IsCustomAttribute,SchemaName,SourceType&$orderby=LogicalName&$top=500`;
+    const url = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes?$select=LogicalName,DisplayName,AttributeTypeName,RequiredLevel,IsValidForCreate,IsValidForUpdate,IsCustomAttribute,SchemaName,SourceType,CreatedOn&$orderby=LogicalName&$top=500`;
     return apiGet(url);
   }
 
-  // Fetch StateAttributeMetadata and StatusAttributeMetadata option sets for an entity
+  // Fetch StateAttributeMetadata and StatusAttributeMetadata option sets for an entity.
+  // OptionSet.Options is a nested collection — needs $expand, not just $select,
+  // same requirement as getPicklistOptions below (without it, Options comes back empty).
   async function getStateStatusOptions(entityName) {
     const [stateRes, statusRes] = await Promise.allSettled([
-      apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes/Microsoft.Dynamics.CRM.StateAttributeMetadata?$select=LogicalName,OptionSet`),
-      apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes/Microsoft.Dynamics.CRM.StatusAttributeMetadata?$select=LogicalName,OptionSet`),
+      apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes/Microsoft.Dynamics.CRM.StateAttributeMetadata?$select=LogicalName&$expand=OptionSet($select=Options)`),
+      apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes/Microsoft.Dynamics.CRM.StatusAttributeMetadata?$select=LogicalName&$expand=OptionSet($select=Options)`),
     ]);
     return {
       stateOptions:  stateRes.status  === 'fulfilled' ? (stateRes.value.value  || []) : [],
@@ -366,16 +368,32 @@
     return all;
   }
 
+  // ── Security Role Helper — full relationship graph ───────────────────────────
+
+  // Fetch ALL relationships for an entity (1:N, N:1, N:N) — no inner $select,
+  // same workaround as Attributes: some relationship properties 400 when
+  // selected explicitly, so we take the full objects back.
+  async function getEntityRelationships(entityLogicalName) {
+    const path = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityLogicalName}')?$select=LogicalName&$expand=OneToManyRelationships,ManyToOneRelationships,ManyToManyRelationships`;
+    return apiGet(path);
+  }
+
   // ── Phase 5: Business Rules ──────────────────────────────────────────────────
 
-  // Fetch all business rules (category=2 workflows) — active and inactive.
-  async function getBusinessRules() {
-    const filter = encodeURIComponent(`category eq 2`);
+  // Fetch business rules (category=2 workflows) — active and inactive.
+  // entityName is optional: pass it to scope to one entity's rules (the normal
+  // case), omit it to get every business rule in the org (solution-checker's
+  // missing-dependency scan needs the full set to cross-reference by entity itself).
+  async function getBusinessRules(entityName) {
+    const filterParts = ['category eq 2'];
+    if (entityName) filterParts.push(`primaryentity eq '${entityName}'`);
+    const filter = encodeURIComponent(filterParts.join(' and '));
     try {
       return await apiGet(`/api/data/v9.2/workflows?$filter=${filter}&$select=name,workflowid,primaryentity,statecode&$top=2000`);
     } catch (_) {
       // Fallback if primaryentity field is unsupported — omit it and skip entity filtering
-      return apiGet(`/api/data/v9.2/workflows?$filter=${filter}&$select=name,workflowid,statecode&$top=2000`);
+      const fallbackFilter = encodeURIComponent('category eq 2');
+      return apiGet(`/api/data/v9.2/workflows?$filter=${fallbackFilter}&$select=name,workflowid,statecode&$top=2000`);
     }
   }
 
@@ -447,6 +465,69 @@
     }
   }
 
+  // Primary key / primary name attribute logical names — used to identify records
+  // by their name instead of GUID when comparing across environments.
+  async function getEntityKeyAttributes(entityName) {
+    return apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')?$select=PrimaryIdAttribute,PrimaryNameAttribute`);
+  }
+
+  // Run a FetchXML query and follow @odata.nextLink until all pages are collected.
+  // Requests formatted-value annotations so lookups/optionsets come back as
+  // human-readable labels — needed because raw GUIDs never match across environments.
+  async function executeFetchXmlAll(entitySetName, fetchXml, maxRecords = 5000) {
+    const base = getOrgUrl();
+    const all = [];
+    let url = `${base}/api/data/v9.2/${entitySetName}?fetchXml=${encodeURIComponent(fetchXml)}`;
+    while (url && all.length < maxRecords) {
+      let res;
+      try {
+        res = await fetch(url, {
+          method: 'GET',
+          credentials: 'include',
+          headers: {
+            'Accept': 'application/json',
+            'OData-MaxVersion': '4.0',
+            'OData-Version': '4.0',
+            'Prefer': 'odata.include-annotations="OData.Community.Display.V1.FormattedValue",odata.maxpagesize=500',
+          },
+        });
+      } catch (err) {
+        throw new Error('Network error — are you on a Dynamics page? ' + err.message);
+      }
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          throw new Error('Session may have expired — please refresh the Dynamics page and try again.');
+        }
+        let detail = '';
+        try { detail = (await res.json()).error?.message || ''; } catch (_) {}
+        throw new Error(`API ${res.status}: ${detail || res.statusText}`);
+      }
+      const data = await res.json();
+      all.push(...(data.value || []));
+      url = data['@odata.nextLink'] || null;
+    }
+    return all;
+  }
+
+  // Fetch the Power Platform Environment ID (distinct from the Dataverse
+  // OrganizationId) — needed to build make.powerapps.com deep links now that
+  // the classic web client's customization pages (tools/systemcustomization/...)
+  // have been retired by Microsoft and no longer resolve.
+  async function getEnvironmentId() {
+    const data = await apiGet(`/api/data/v9.2/RetrieveCurrentOrganization(AccessType=Microsoft.Dynamics.CRM.EndpointAccessType'Default')`);
+    return data && data.Detail && data.Detail.EnvironmentId;
+  }
+
+  // The maker portal's form editor deep link is solution-scoped — needed to
+  // build the "Editar Formulario" link. Every org always has a system
+  // solution with uniquename 'Default', so that's the one we resolve to.
+  async function getDefaultSolutionId() {
+    const path = `/api/data/v9.2/solutions?$select=solutionid,uniquename&$filter=${encodeURIComponent("uniquename eq 'Default'")}`;
+    const data = await apiGet(path);
+    const sol = data.value && data.value[0];
+    return sol ? sol.solutionid : null;
+  }
+
   // ── Workflow Tools ────────────────────────────────────────────────────────────
 
   // Fetch a workflow record's XAML and metadata by GUID.
@@ -486,9 +567,14 @@
     executeFetchXml,
     // Phase 5
     getEntityMetadataId,
+    getEntityRelationships,
     getBusinessRules,
     getSavedQuery,
     getWorkflowXaml,
+    getEntityKeyAttributes,
+    executeFetchXmlAll,
+    getEnvironmentId,
+    getDefaultSolutionId,
     // Phase 6 — Metadata / XML
     getEntityAttributes,
     getStateStatusOptions,
