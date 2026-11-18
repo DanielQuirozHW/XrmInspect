@@ -24,6 +24,7 @@ function buildRelatedTablesFeature() {
   btn.addEventListener('click', async () => {
     if (isLoading) return;
     if (state.relatedTablesResult) { state.relatedTablesResult = null; renderSidebar(); return; }
+    closeSiblingPanels('utilityResults', 'relatedTablesResult');
     state.relatedTablesResult = { loading: true };
     renderSidebar();
 
@@ -239,6 +240,108 @@ function flashSelectedElement(el) {
   setTimeout(() => target && target.classList.remove('xrminspect-selected'), 2000);
 }
 
+// ── Matriz de Roles de Seguridad ──────────────────────────────────────────────
+
+const PRIVILEGE_TYPE_LABELS = {
+  Create: 'Crear', Read: 'Leer', Write: 'Escribir', Delete: 'Eliminar',
+  Append: 'Anexar', AppendTo: 'Anexar a', Assign: 'Asignar', Share: 'Compartir',
+};
+
+// PrivilegeDepthMask's exact bit layout isn't publicly documented — this takes
+// the highest (most permissive) bit set, which is correct whether the field
+// turns out to be a true combinable bitmask or a discrete value that happens
+// to equal one of these same powers of two (1=Local/BU, 2=Deep/BU padre-hijo,
+// 4=Global/Organización — Basic/Usuario has no bit, it's the default when a
+// roleprivileges row exists with none of the higher bits set). Sanity-check
+// against a real org: System Administrator should show "Organización" on
+// every cell.
+function privilegeDepthLabel(mask) {
+  if (mask == null) return 'Usuario';
+  if (mask & 4) return 'Organización';
+  if (mask & 2) return 'Unidad de Negocio (Raíz y Secundarias)';
+  if (mask & 1) return 'Unidad de Negocio';
+  return 'Usuario';
+}
+
+const ROLE_MATRIX_ROW_LIMIT = 200;
+
+function buildRolePrivilegeMatrixFeature() {
+  const c = h('div', {});
+  const noInfo = !state.formInfo;
+  const isLoading = state.rolePrivilegeMatrixResult && state.rolePrivilegeMatrixResult.loading;
+  const btn = h('button', { class: 'feature-btn', disabled: noInfo || isLoading });
+  btn.appendChild(h('span', { class: 'feature-icon' }, '🛡️'));
+  btn.appendChild(h('span', { class: 'feature-text' },
+    h('div', { class: 'feature-name' }, isLoading ? 'Buscando…' : '¿Qué roles tienen permisos sobre esta tabla?'),
+    h('div', { class: 'feature-desc' }, 'Matriz de privilegios por rol de seguridad, igual al editor nativo')
+  ));
+
+  if (noInfo) {
+    c.appendChild(btn);
+    c.appendChild(buildFormInfoRequiredNote());
+    return c;
+  }
+
+  btn.addEventListener('click', async () => {
+    if (isLoading) return;
+    if (state.rolePrivilegeMatrixResult) { state.rolePrivilegeMatrixResult = null; renderSidebar(); return; }
+    closeSiblingPanels('utilityResults', 'rolePrivilegeMatrixResult');
+    const entityName = state.formInfo.entityName;
+    state.rolePrivilegeMatrixResult = { loading: true, entityName };
+    renderSidebar();
+    try {
+      const api = window.XrmInspectAPI;
+      if (!api) throw new Error('Módulo API no cargado.');
+      const data = await api.getRolePrivilegeMatrix(entityName);
+      state.rolePrivilegeMatrixResult = { entityName, ...data };
+    } catch (err) {
+      state.rolePrivilegeMatrixResult = { entityName, error: err.message || String(err) };
+    }
+    renderSidebar();
+  });
+  c.appendChild(btn);
+  if (state.rolePrivilegeMatrixResult) c.appendChild(buildRolePrivilegeMatrixResult(state.rolePrivilegeMatrixResult));
+  return c;
+}
+
+function buildRolePrivilegeMatrixResult(result) {
+  const panel = h('div', { class: 'result-panel visible border-blue' });
+  panel.appendChild(resultCloseButton(() => { state.rolePrivilegeMatrixResult = null; renderSidebar(); }));
+  if (result.loading) { panel.appendChild(spinner(`Buscando roles con permisos sobre ${result.entityName}…`)); return panel; }
+  if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  panel.appendChild(h('div', { class: 'result-title' }, `Roles de Seguridad — ${result.entityName}`));
+
+  if (!result.roles || !result.roles.length) {
+    panel.appendChild(h('div', { class: 'dep-empty', style: 'padding:0' }, 'Ningún rol tiene privilegios sobre esta tabla.'));
+    return panel;
+  }
+
+  const shownRoles = result.roles.slice(0, ROLE_MATRIX_ROW_LIMIT);
+  if (result.roles.length > ROLE_MATRIX_ROW_LIMIT) {
+    panel.appendChild(h('div', { class: 'warn-box', style: 'margin-bottom:8px;font-size:11px;' },
+      `⚠ Mostrando los primeros ${ROLE_MATRIX_ROW_LIMIT} de ${result.roles.length} roles.`));
+  }
+
+  const table = h('table', { class: 'meta-table' });
+  const headerRow = h('tr', {}, h('th', {}, 'Rol'));
+  result.privileges.forEach(p => headerRow.appendChild(h('th', {}, PRIVILEGE_TYPE_LABELS[p] || p)));
+  table.appendChild(headerRow);
+
+  shownRoles.forEach(role => {
+    const tr = h('tr', {}, h('td', {}, role.roleName));
+    result.privileges.forEach(p => {
+      const has = Object.prototype.hasOwnProperty.call(role.access, p);
+      tr.appendChild(h('td', { style: has ? 'color:#93c5fd;' : 'color:#3d4462;' },
+        has ? privilegeDepthLabel(role.access[p]) : 'Ninguno'));
+    });
+    table.appendChild(tr);
+  });
+
+  panel.appendChild(h('div', { style: 'overflow-x:auto;' }, table));
+  return panel;
+}
+
 // ── Field Inspector ──────────────────────────────────────────────────────────
 
 function buildFieldInspectorFeature() {
@@ -273,6 +376,7 @@ async function onFieldClick(e) {
   e.preventDefault(); e.stopPropagation();
   flashSelectedElement(e.target);
   cancelPicking();
+  closeSiblingPanels('formInspectorResults', 'fieldResult');
   const fieldName = getFieldNameFromElement(e.target);
   if (!fieldName) { state.fieldResult = { error: 'No se pudo determinar el nombre del campo. Hacé clic directamente en el campo.' }; renderSidebar(); return; }
   state.fieldResult = { loading: true };
@@ -363,8 +467,15 @@ function buildFieldResult(result) {
     if (state.inlineFieldDeps && !isLoadingDeps) panel.appendChild(buildFieldDepsResult(state.inlineFieldDeps));
   }
 
-  // Phase 5: OptionSet valid values collapsible table
+  // Phase 5: OptionSet valid values collapsible table. statuscode specifically
+  // gets grouped by its associated statecode (Activo/Inactivo/…) — Dataverse's
+  // StatusAttributeMetadata carries a State value per option (via $expand=
+  // OptionSet) that Xrm.Page.getAttribute().getOptions() never exposes
+  // client-side, so this needs its own Web API call. That call is deferred
+  // until the user actually expands this section (first click), not fetched
+  // up front for every field — most fields here aren't statuscode.
   if (result.options && result.options.length) {
+    const isStatusCode = result.logicalName === 'statuscode';
     let optionsOpen = false;
     const section = h('div', { class: 'options-section' });
     const toggleRow = h('div', { style: 'display:flex;align-items:center;gap:6px;' });
@@ -381,24 +492,76 @@ function buildFieldResult(result) {
     toggleRow.appendChild(copyAllBtn);
     const body = h('div', { class: 'options-body' });
 
-    const table = h('table', { class: 'options-table' });
-    const thead = h('tr', {}, h('th', {}, 'Etiqueta'), h('th', {}, 'Valor'));
-    table.appendChild(thead);
-    result.options.forEach(opt => {
-      const copyBtn = h('button', { class: 'options-copy' }, 'Copiar');
-      copyBtn.addEventListener('click', () => copyText(String(opt.value), copyBtn));
-      const tr = h('tr', {},
-        h('td', {}, opt.text),
-        h('td', {}, h('span', {}, String(opt.value)), copyBtn)
-      );
-      table.appendChild(tr);
-    });
-    body.appendChild(table);
+    function buildOptionsTable(options) {
+      const table = h('table', { class: 'options-table' });
+      table.appendChild(h('tr', {}, h('th', {}, 'Etiqueta'), h('th', {}, 'Valor')));
+      options.forEach(opt => {
+        const copyBtn = h('button', { class: 'options-copy' }, 'Copiar');
+        copyBtn.addEventListener('click', () => copyText(String(opt.value), copyBtn));
+        table.appendChild(h('tr', {}, h('td', {}, opt.text), h('td', {}, h('span', {}, String(opt.value)), copyBtn)));
+      });
+      return table;
+    }
 
-    toggle.addEventListener('click', () => {
+    // Groups: Activo(0) before Inactivo(1) before any other/unrecognized state,
+    // matching the statecode convention already documented in CLAUDE.md.
+    function buildGroupedByState(stateMap, statusStateMap) {
+      const byState = new Map();
+      result.options.forEach(opt => {
+        const stateVal = statusStateMap.has(opt.value) ? statusStateMap.get(opt.value) : null;
+        const key = stateVal != null ? stateVal : -1;
+        if (!byState.has(key)) byState.set(key, []);
+        byState.get(key).push(opt);
+      });
+      const wrap = h('div', {});
+      [...byState.keys()].sort((a, b) => a - b).forEach(key => {
+        const label = key === -1 ? '⚠ Estado no encontrado' : `${stateMap.get(key) || 'Estado ' + key} (${key})`;
+        wrap.appendChild(h('div', { style: 'font-size:11px;font-weight:600;color:#93c5fd;margin:6px 0 2px;' }, label));
+        wrap.appendChild(buildOptionsTable(byState.get(key)));
+      });
+      return wrap;
+    }
+
+    function renderBody() {
+      body.innerHTML = '';
+      if (!isStatusCode) { body.appendChild(buildOptionsTable(result.options)); return; }
+      if (result._statusGroupsLoading) { body.appendChild(spinner('Agrupando por estado…')); return; }
+      if (result._statusGroups) { body.appendChild(buildGroupedByState(result._statusGroups.stateMap, result._statusGroups.statusStateMap)); return; }
+      body.appendChild(buildOptionsTable(result.options));
+      if (result._statusGroupsError) {
+        body.appendChild(h('div', { class: 'warn-box', style: 'margin-top:6px;font-size:10px;' },
+          '⚠ No se pudo agrupar por estado: ' + result._statusGroupsError));
+      }
+    }
+    renderBody();
+
+    toggle.addEventListener('click', async () => {
       optionsOpen = !optionsOpen;
       body.classList.toggle('open', optionsOpen);
       toggle.querySelector('.options-chevron').textContent = optionsOpen ? '▼' : '▶';
+
+      const canResolve = isStatusCode && !result._statusGroups && !result._statusGroupsLoading &&
+        state.formInfo && state.formInfo.entityName && window.XrmInspectAPI;
+      if (optionsOpen && canResolve) {
+        result._statusGroupsLoading = true;
+        renderBody();
+        try {
+          const data = await window.XrmInspectAPI.getStateStatusOptions(state.formInfo.entityName);
+          const stateMap = new Map();
+          (data.stateOptions || []).forEach(attr => (attr.OptionSet && attr.OptionSet.Options || []).forEach(o => {
+            stateMap.set(o.Value, (o.Label && o.Label.UserLocalizedLabel && o.Label.UserLocalizedLabel.Label) || String(o.Value));
+          }));
+          const statusStateMap = new Map();
+          (data.statusOptions || []).forEach(attr => (attr.OptionSet && attr.OptionSet.Options || []).forEach(o => {
+            statusStateMap.set(o.Value, o.State);
+          }));
+          result._statusGroups = { stateMap, statusStateMap };
+        } catch (err) {
+          result._statusGroupsError = err.message || String(err);
+        }
+        result._statusGroupsLoading = false;
+        renderBody();
+      }
     });
 
     section.appendChild(toggleRow);
@@ -423,9 +586,30 @@ function buildUnlockFieldFeature() {
   btn.addEventListener('click', () => state.pickingUnlock ? cancelPicking() : startUnlockPick());
   c.appendChild(btn);
   if (state.unlockResult) {
-    c.appendChild(state.unlockResult.success
-      ? h('div', { class: 'success-box' }, '✓ Desbloqueado: ' + state.unlockResult.fieldName)
-      : h('div', { class: 'error-box' }, '⚠ ' + (state.unlockResult.error || 'Error desconocido')));
+    if (state.unlockResult.success) {
+      const isLocked = !!state.unlockResult.locked;
+      const isBusy = !!state.unlockResult.busy;
+      const box = h('div', { class: 'success-box' },
+        (isLocked ? '🔒 Bloqueado de nuevo: ' : '✓ Desbloqueado: ') + state.unlockResult.fieldName + ' '
+      );
+      const toggleBtn = h('button', { class: 'form-info-btn', style: 'margin-left:8px;' },
+        isBusy ? '…' : (isLocked ? '🔓 Desbloquear de nuevo' : '🔒 Bloquear de nuevo'));
+      if (isBusy) toggleBtn.disabled = true;
+      toggleBtn.addEventListener('click', async () => {
+        if (state.unlockResult.busy) return;
+        const fieldName = state.unlockResult.fieldName;
+        const goingToLock = !state.unlockResult.locked;
+        state.unlockResult = Object.assign({}, state.unlockResult, { busy: true });
+        renderSidebar();
+        const r = await runInPageContext(goingToLock ? lockField : unlockField, [fieldName]);
+        state.unlockResult = r.error ? { error: r.error } : { success: true, fieldName, locked: goingToLock };
+        renderSidebar();
+      });
+      box.appendChild(toggleBtn);
+      c.appendChild(box);
+    } else {
+      c.appendChild(h('div', { class: 'error-box' }, '⚠ ' + (state.unlockResult.error || 'Error desconocido')));
+    }
   }
   if (state.pickingUnlock) {
     c.appendChild(h('div', { class: 'click-hint' }, '👆 Hacé clic en un campo bloqueado del formulario'));
@@ -449,6 +633,7 @@ async function onUnlockClick(e) {
   if (host && host.contains(e.target)) return;
   e.preventDefault(); e.stopPropagation();
   cancelPicking();
+  closeSiblingPanels('formInspectorResults', 'unlockResult');
   const fieldName = getFieldNameFromElement(e.target);
   if (!fieldName) { state.unlockResult = { error: 'No se pudo determinar el nombre del campo.' }; renderSidebar(); return; }
   state.unlockResult = await runInPageContext(unlockField, [fieldName]);
@@ -457,21 +642,46 @@ async function onUnlockClick(e) {
 
 // ── Mostrar Campos, Tabs y Secciones Ocultas ─────────────────────────────────
 
+// The MAIN button itself is the toggle — clicking it a 2nd time re-hides
+// exactly what the 1st click made visible (via the same fields/tabs/sections
+// list showAllHiddenFields() returned), and a 3rd click shows them again.
+// Previously the revert only existed as a small secondary button buried
+// inside the success box, so the main 👁 button itself never seemed to
+// "revert" — this is why the toggle looked broken despite hideFields()
+// already existing and working correctly.
 function buildShowHiddenFieldsFeature() {
   const c = h('div', {});
   const result = state.showHiddenFieldsResult;
   const isLoading = result && result.loading;
   const isHiding = result && result.hiding;
+  const isShown = !!(result && result.shown); // something is currently forced-visible by this tool
+
   const btn = h('button', { class: 'feature-btn' },
-    h('span', { class: 'feature-icon' }, '👁'),
+    h('span', { class: 'feature-icon' }, isShown ? '🙈' : '👁'),
     h('span', { class: 'feature-text' },
-      h('div', { class: 'feature-name' }, isLoading ? 'Mostrando…' : 'Mostrar Campos, Tabs y Secciones Ocultas'),
-      h('div', { class: 'feature-desc' }, 'Fuerza visible=true en todo el formulario: campos, tabs y secciones')
+      h('div', { class: 'feature-name' },
+        isLoading ? 'Mostrando…' : isHiding ? 'Ocultando…' : isShown ? 'Ocultar de Nuevo' : 'Mostrar Campos, Tabs y Secciones Ocultas'),
+      h('div', { class: 'feature-desc' }, isShown
+        ? 'Vuelve a ocultar exactamente lo que este botón mostró'
+        : 'Fuerza visible=true en todo el formulario: campos, tabs y secciones')
     )
   );
   if (isLoading || isHiding) btn.disabled = true;
   btn.addEventListener('click', async () => {
-    if (state.showHiddenFieldsResult && (state.showHiddenFieldsResult.loading || state.showHiddenFieldsResult.hiding)) return;
+    if (isLoading || isHiding) return;
+
+    if (isShown) {
+      // 2nd click — revert only what we made visible, not the whole form.
+      state.showHiddenFieldsResult = Object.assign({}, result, { hiding: true });
+      renderSidebar();
+      const hideResult = await runInPageContext(hideFields, [{ fields: result.fields, tabs: result.tabs, sections: result.sections }]);
+      state.showHiddenFieldsResult = hideResult.error ? { error: hideResult.error } : null;
+      renderSidebar();
+      return;
+    }
+
+    // 1st (or 3rd, 5th, …) click — show whatever is currently hidden.
+    closeSiblingPanels('formInspectorResults', 'showHiddenFieldsResult');
     state.showHiddenFieldsResult = { loading: true };
     renderSidebar();
     state.showHiddenFieldsResult = await runInPageContext(showAllHiddenFields, []);
@@ -501,18 +711,6 @@ function buildShowHiddenFieldsResult(result) {
     copyText(names.join('\n'), copyBtn);
   });
   box.appendChild(copyBtn);
-
-  const hideBtn = h('button', { class: 'form-info-btn', style: 'margin-left:8px;' }, result.hiding ? 'Ocultando…' : 'Ocultar de nuevo');
-  if (result.hiding) hideBtn.disabled = true;
-  hideBtn.addEventListener('click', async () => {
-    if (state.showHiddenFieldsResult.hiding) return;
-    state.showHiddenFieldsResult = Object.assign({}, result, { hiding: true });
-    renderSidebar();
-    const hideResult = await runInPageContext(hideFields, [{ fields, tabs, sections }]);
-    state.showHiddenFieldsResult = hideResult.error ? { error: hideResult.error } : null;
-    renderSidebar();
-  });
-  box.appendChild(hideBtn);
   return box;
 }
 
@@ -548,6 +746,7 @@ async function onSubgridClick(e) {
   if (host && host.contains(e.target)) return;
   e.preventDefault(); e.stopPropagation();
   cancelPicking();
+  closeSiblingPanels('formInspectorResults', 'subgridResult');
   const name = getSubgridNameFromElement(e.target);
   if (!name) { state.subgridResult = { error: 'No se pudo identificar una subgrilla aquí.' }; renderSidebar(); return; }
   state.subgridResult = { loading: true };
@@ -648,6 +847,7 @@ function buildBusinessRulesFeature() {
 
   btn.addEventListener('click', async () => {
     if (state.businessRulesResult && state.businessRulesResult.loading) return;
+    closeSiblingPanels('utilityResults', 'businessRulesResult');
     const entityName = state.formInfo.entityName;
     state.businessRulesResult = { loading: true, entityName };
     renderSidebar();
@@ -734,6 +934,52 @@ function buildLogicalNameOverlayFeature() {
 
 // ── Ver Valores del Registro ─────────────────────────────────────────────────
 
+// Xrm.Page.data.entity.attributes only contains attributes bound to a control
+// on the CURRENT form — statuscode/statecode/createdon/modifiedon and custom
+// fields not placed on this particular form never show up there even though
+// they exist on the record. We always merge these back in via the Web API.
+const ALWAYS_INCLUDE_FIELDS = ['statecode', 'statuscode', 'createdon', 'modifiedon'];
+
+// Fetches the fields that Xrm.Page silently omits (see ALWAYS_INCLUDE_FIELDS
+// above, plus every custom attribute — any publisher prefix, not just "new_")
+// and appends them to result.fields in place.
+async function mergeAlwaysIncludeFields(result, info) {
+  const api = window.XrmInspectAPI;
+  if (!api || !info || !info.entityName || !info.recordId) return;
+
+  const existing = new Set(result.fields.map(f => f.logicalName));
+  let attrs = [];
+  try { attrs = (await api.getEntityAttributes(info.entityName)).value || []; } catch (_) {}
+
+  const customNames = attrs
+    .filter(a => a.IsCustomAttribute && a.IsValidForRead !== false)
+    .filter(a => {
+      const t = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '');
+      return t !== 'VirtualType' && t !== 'ImageType' && t !== 'FileType';
+    })
+    .map(a => a.LogicalName);
+
+  const wanted = [...new Set([...ALWAYS_INCLUDE_FIELDS, ...customNames])].filter(n => !existing.has(n));
+  if (!wanted.length) return;
+
+  let data;
+  try {
+    const entitySet = await api.getEntitySetName(info.entityName);
+    data = await api.getRecordFieldValues(entitySet, info.recordId, wanted);
+  } catch (_) {
+    return;
+  }
+
+  wanted.forEach(name => {
+    if (!(name in data)) return;
+    const formatted = data[`${name}@OData.Community.Display.V1.FormattedValue`];
+    const raw = data[name];
+    const value = formatted != null ? formatted : (raw == null ? null : String(raw));
+    result.fields.push({ logicalName: name, type: null, value, isDirty: false });
+  });
+  result.fields.sort((a, b) => a.logicalName.localeCompare(b.logicalName));
+}
+
 function buildFieldValuesFeature() {
   const c = h('div', {});
   const noInfo = !state.formInfo;
@@ -753,9 +999,12 @@ function buildFieldValuesFeature() {
   btn.addEventListener('click', async () => {
     if (state.fieldValuesResult && state.fieldValuesResult.loading) return;
     if (state.fieldValuesResult) { state.fieldValuesResult = null; renderSidebar(); return; }
+    closeSiblingPanels('recordDataResults', 'fieldValuesResult');
     state.fieldValuesResult = { loading: true };
     renderSidebar();
-    state.fieldValuesResult = await runInPageContext(getAllFieldValues, []);
+    const result = await runInPageContext(getAllFieldValues, []);
+    if (!result.error) await mergeAlwaysIncludeFields(result, state.formInfo);
+    state.fieldValuesResult = result;
     renderSidebar();
   });
   c.appendChild(btn);
@@ -854,6 +1103,7 @@ function buildUnsavedDiffFeature() {
   btn.addEventListener('click', async () => {
     if (state.unsavedDiffResult && state.unsavedDiffResult.loading) return;
     if (state.unsavedDiffResult) { state.unsavedDiffResult = null; renderSidebar(); return; }
+    closeSiblingPanels('recordDataResults', 'unsavedDiffResult');
     state.unsavedDiffResult = { loading: true };
     renderSidebar();
     state.unsavedDiffResult = await runInPageContext(getAllFieldValues, []);

@@ -10,6 +10,7 @@
 // caught up yet.
 function tryAutoLoadFormInfo(delay) {
   state.formInfoError = null;
+  state.formInfoRequested = true;
   const navKeyAtCall = state.navKey;
   const expectedEtn = new URLSearchParams(window.location.search).get('etn');
 
@@ -46,6 +47,24 @@ function buildFormInfoCard() {
       });
       box.appendChild(retryBtn);
       return box;
+    }
+    // No auto-load on navigation or sidebar-open anymore — the user has to
+    // explicitly ask for it, same warn-box + Cargar pattern as
+    // buildFormInfoRequiredNote() elsewhere in the sidebar.
+    if (!state.formInfoRequested) {
+      const row = h('div', { class: 'warn-box', style: 'margin-bottom:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;' },
+        '⚠ Info del Formulario no cargada'
+      );
+      const loadBtn = h('button', { class: 'btn-primary', style: 'padding:3px 10px;font-size:11px;flex-shrink:0;' }, 'Cargar');
+      loadBtn.addEventListener('click', () => {
+        // tryAutoLoadFormInfo sets formInfoRequested=true synchronously (before
+        // its first await) — call it before renderSidebar() so this same render
+        // picks up the spinner branch below instead of flashing this button again.
+        tryAutoLoadFormInfo(0);
+        renderSidebar();
+      });
+      row.appendChild(loadBtn);
+      return row;
     }
     return h('div', { style: 'padding:4px 0 8px;' }, spinner('Cargando info del formulario…'));
   }
@@ -150,6 +169,7 @@ function buildFormInfoCard() {
     summaryBtn.addEventListener('click', async () => {
       if (state.formSummaryResult && state.formSummaryResult.loading) return;
       if (state.formSummaryResult) { state.formSummaryResult = null; renderSidebar(); return; }
+      closeSiblingPanels('formInfoTools', 'formSummaryResult');
       state.formSummaryResult = { loading: true, entityName: info.entityName, formName: info.formName };
       renderSidebar();
       try {
@@ -167,6 +187,7 @@ function buildFormInfoCard() {
     metaBtn.addEventListener('click', async () => {
       if (state.entityMetadataResult && state.entityMetadataResult.loading) return;
       if (state.entityMetadataResult) { state.entityMetadataResult = null; renderSidebar(); return; }
+      closeSiblingPanels('formInfoTools', 'entityMetadataResult');
       state.entityMetadataResult = { loading: true, entityName: info.entityName };
       renderSidebar();
       try {
@@ -1151,6 +1172,7 @@ function buildFormFeatureSection() {
   section.appendChild(buildCollapsibleSection('utilities', '🛠 Utilidades', false, (c) => {
     c.appendChild(buildBusinessRulesFeature());
     c.appendChild(buildRelatedTablesFeature());
+    c.appendChild(buildRolePrivilegeMatrixFeature());
   }));
 
   return section;

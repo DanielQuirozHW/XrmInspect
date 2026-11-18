@@ -341,6 +341,7 @@ async function buildSharedData(solutionComponents, api) {
 }
 
 async function loadMissingDeps() {
+  closeSiblingPanels('solutionResults', 'missingDepsResult');
   const api = window.XrmInspectAPI;
   if (!api) { state.missingDepsResult = { error: 'Módulo API no cargado.' }; renderSidebar(); return; }
 

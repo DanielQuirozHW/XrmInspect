@@ -43,6 +43,7 @@ async function onDepsFieldClick(e) {
   e.preventDefault(); e.stopPropagation();
   flashSelectedElement(e.target);
   cancelPicking();
+  closeSiblingPanels('dependencyResults', 'fieldDepsResult');
 
   const fieldName = getFieldNameFromElement(e.target);
   if (!fieldName) {
@@ -82,6 +83,12 @@ async function onDepsFieldClick(e) {
     const depsData = await api.getFieldDependencies(meta.MetadataId);
     const deps = depsData.value || [];
 
+    // Step 4: RetrieveDependenciesForDelete never returns the dependent
+    // component's name, only its componenttype + objectid — resolve real
+    // names (and, for type 29, the category that tells workflow/business
+    // rule/modern flow apart) with one batched query per component type.
+    await resolveDependencyNames(deps, api);
+
     state.fieldDepsResult = {
       fieldName,
       entityName: formInfo.entityName,
@@ -93,6 +100,63 @@ async function onDepsFieldClick(e) {
     state.fieldDepsResult = { error: err.message || String(err) };
   }
   renderSidebar();
+}
+
+// Maps a componenttype number to where its real name lives. workflow (29)
+// also fetches `category` so callers can tell classic workflow (0), business
+// rule (2) and modern Power Automate flow (5) apart — they're all rows in the
+// same `workflow` table, sharing componenttype 29.
+const COMPONENT_NAME_SOURCES = {
+  26: { entitySet: 'savedqueries',              idField: 'savedqueryid',              nameField: 'name' },
+  29: { entitySet: 'workflows',                 idField: 'workflowid',                nameField: 'name', extraSelect: ['category'] },
+  59: { entitySet: 'savedqueryvisualizations',  idField: 'savedqueryvisualizationid', nameField: 'name' },
+  60: { entitySet: 'systemforms',               idField: 'formid',                    nameField: 'name' },
+  61: { entitySet: 'webresourceset',            idField: 'webresourceid',             nameField: 'name' },
+  90: { entitySet: 'plugintypes',               idField: 'plugintypeid',              nameField: 'name' },
+  91: { entitySet: 'pluginassemblies',          idField: 'pluginassemblyid',          nameField: 'name' },
+  92: { entitySet: 'sdkmessageprocessingsteps', idField: 'sdkmessageprocessingstepid',nameField: 'name' },
+};
+
+// Mutates each dep in place, adding _resolvedName (and _resolvedCategory for
+// workflows/flows/business rules) when its componenttype is resolvable.
+// Deps of a type with no known name source (e.g. raw Attribute/Relationship
+// dependencies) are left alone — the renderer falls back to "(sin nombre)".
+async function resolveDependencyNames(deps, api) {
+  const idsByType = new Map();
+  deps.forEach(dep => {
+    const src = COMPONENT_NAME_SOURCES[dep.dependentcomponenttype];
+    if (!src || !dep.dependentcomponentobjectid) return;
+    const id = dep.dependentcomponentobjectid.replace(/[{}]/g, '');
+    if (!idsByType.has(dep.dependentcomponenttype)) idsByType.set(dep.dependentcomponenttype, new Set());
+    idsByType.get(dep.dependentcomponenttype).add(id);
+  });
+  if (!idsByType.size) return;
+
+  const recordsByType = new Map();
+  await Promise.all([...idsByType.entries()].map(async ([type, idSet]) => {
+    const src = COMPONENT_NAME_SOURCES[type];
+    const map = await api.batchGetNames(src.entitySet, src.idField, src.nameField, [...idSet], src.extraSelect);
+    recordsByType.set(type, map);
+  }));
+
+  deps.forEach(dep => {
+    const src = COMPONENT_NAME_SOURCES[dep.dependentcomponenttype];
+    if (!src || !dep.dependentcomponentobjectid) return;
+    const id = dep.dependentcomponentobjectid.replace(/[{}]/g, '').toLowerCase();
+    const record = recordsByType.get(dep.dependentcomponenttype) && recordsByType.get(dep.dependentcomponenttype).get(id);
+    if (!record) return;
+    dep._resolvedName = record[src.nameField];
+    if (src.extraSelect && src.extraSelect.includes('category')) dep._resolvedCategory = record.category;
+  });
+}
+
+// category on the workflow table: 0=classic Workflow, 2=Business Rule,
+// 5=modern (cloud) Flow — see CLAUDE.md / form-info.js CAT_NAMES for the same
+// convention already used elsewhere in this codebase.
+function workflowCategoryInfo(category) {
+  if (category === 2) return { name: 'Regla de Negocio', group: 'rules', icon: '📜' };
+  if (category === 5) return { name: 'Flow (Power Automate)', group: 'flows', icon: '🔁' };
+  return { name: 'Workflow', group: 'flows', icon: '🔁' };
 }
 
 function buildFieldDepsResult(result) {
@@ -108,12 +172,16 @@ function buildFieldDepsResult(result) {
     return panel;
   }
 
-  // Group by component type category
+  // Group by component type category — workflow (29) is split into
+  // Workflow/Regla de Negocio/Flow subgroups using the category resolved by
+  // resolveDependencyNames(), since all three share componenttype 29.
   const grouped = {};
   for (const g of DEP_GROUPS) grouped[g.key] = [];
   for (const dep of result.deps) {
     const typeNum = dep.dependentcomponenttype;
-    const info = COMP_TYPE[typeNum] || { name: `Component (${typeNum})`, group: 'other', icon: '📦' };
+    const info = typeNum === 29
+      ? workflowCategoryInfo(dep._resolvedCategory)
+      : (COMP_TYPE[typeNum] || { name: `Componente (tipo ${typeNum})`, group: 'other', icon: '📦' });
     const entry = { dep, info };
     (grouped[info.group] = grouped[info.group] || []).push(entry);
   }
@@ -144,27 +212,39 @@ function buildDepGroup(label, items, orgUrl) {
   } else {
     items.forEach(({ dep, info }) => {
       const objId = dep.dependentcomponentobjectid;
-      const shortId = objId ? objId.replace(/[{}]/g, '').substring(0, 8) + '…' : '—';
+      // Never show the raw GUID as if it were a name — resolveDependencyNames()
+      // fills _resolvedName for every componenttype we know how to look up;
+      // anything else (e.g. raw Attribute/Relationship deps) falls back to a
+      // labeled placeholder instead of a meaningless GUID fragment.
+      const displayName = dep._resolvedName || `(sin nombre) — ${info.name}`;
       const solutionName = dep.dependentcomponentbasesolutionname || '';
 
       const item = h('div', { class: 'dep-item' },
         h('span', { class: 'dep-item-icon' }, info.icon),
         h('div', { class: 'dep-item-info' },
-          h('div', { class: 'dep-item-name' }, shortId + (solutionName ? ` [${solutionName}]` : '')),
+          h('div', { class: 'dep-item-name' }, displayName + (solutionName ? ` [${solutionName}]` : '')),
           h('div', { class: 'dep-item-type' }, info.name)
         )
       );
 
-      // Open button — navigate to the Dynamics record for this component
+      // Open button — resolves the URL on click (form/view editor links and the
+      // modern-flow link need extra Web API round trips: entity/env/solution id
+      // — see getOpenUrl) rather than precomputing it synchronously at render time.
       if (objId && orgUrl) {
         const openBtn = h('button', { class: 'dep-open-btn' }, 'Abrir');
-        const recordUrl = buildComponentUrl(orgUrl, dep.dependentcomponenttype, objId.replace(/[{}]/g, ''));
-        if (recordUrl) {
-          openBtn.addEventListener('click', () => window.open(recordUrl, '_blank'));
-        } else {
+        openBtn.addEventListener('click', async () => {
           openBtn.disabled = true;
-          openBtn.title = 'No hay enlace directo disponible para este tipo de componente.';
-        }
+          const orig = openBtn.textContent;
+          openBtn.textContent = '…';
+          try {
+            const url = await getOpenUrl(orgUrl, dep.dependentcomponenttype, objId.replace(/[{}]/g, ''), dep, window.XrmInspectAPI);
+            if (url) { window.open(url, '_blank'); openBtn.textContent = orig; openBtn.disabled = false; return; }
+            openBtn.textContent = '⚠ Sin enlace';
+          } catch (_) {
+            openBtn.textContent = '⚠ Error';
+          }
+          setTimeout(() => { openBtn.textContent = orig; openBtn.disabled = false; }, 2000);
+        });
         item.appendChild(openBtn);
       }
       itemsEl.appendChild(item);
@@ -183,31 +263,82 @@ function buildDepGroup(label, items, orgUrl) {
   return grp;
 }
 
-// Build a Dynamics direct-link URL for a component based on its type number.
-// Always strips existing braces from objectId before re-wrapping with { }.
-function buildComponentUrl(orgUrl, typeNum, objectId) {
+// Resolves the correct URL to OPEN (edit) a dependent component, based on its
+// real componenttype (see the comment above COMP_TYPE in ui-core.js for the
+// official number source this replaced). Async because two of these cases
+// need extra Web API round trips that the dependency record alone can't give
+// us — this was the actual reason "Abrir" opened the wrong thing every time,
+// not a wrong URL template:
+//   - type 29 (Workflow / Business Rule / modern Flow, disambiguated by
+//     dep._resolvedCategory from resolveDependencyNames): a cloud Flow only
+//     exists in the maker portal and needs the environment's GUID, which the
+//     OLD code tried to scrape from window.location.pathname — that only
+//     ever worked if you happened to already be on a make.powerapps.com
+//     /environments/ URL, never from the classic *.dynamics.com form this
+//     feature is normally used from. Resolved via api.getEnvironmentId()
+//     instead. Classic workflows and business rules share the same classic
+//     process editor URL (/sfa/workflow/edit.aspx).
+//   - type 60/24 (System Form) and 26 (Saved Query / View): the maker
+//     portal's form/view designer URL is solution-scoped and needs the
+//     table's logical name, which isn't in the dependency record either — an
+//     extra lookup on the form/view row itself (objecttypecode /
+//     returnedtypecode) resolves it, same pattern as the "Editar Formulario"
+//     / "Editar Vista" buttons elsewhere in this extension.
+// TODO(user): validate each branch against a real org — left deliberately
+// explicit/commented per-branch instead of collapsed into a lookup table so
+// each one can be checked independently.
+async function getOpenUrl(orgUrl, typeNum, objectId, dep, api) {
   const cleanId = objectId.replace(/[{}]/g, '');
 
-  // Cloud Flows / Power Automate (type 29) — prefer Maker Portal when envId is in the URL
   if (typeNum === 29) {
-    const envMatch = window.location.pathname.match(/\/environments\/([^/]+)/);
-    const envId = envMatch ? envMatch[1] : null;
-    if (envId) return `https://make.powerapps.com/environments/${envId}/flows/${cleanId}/detail`;
-    return `${orgUrl}/main.aspx?etn=workflow&pagetype=entityrecord&id={${cleanId}}`;
+    if (dep && dep._resolvedCategory === 5) {
+      // Modern (cloud) flow — maker-portal only, no classic web client URL exists.
+      try {
+        const envId = api && await api.getEnvironmentId();
+        if (envId) return `https://make.powerapps.com/environments/${envId}/flows/${cleanId}/details`;
+      } catch (_) {}
+      return null;
+    }
+    // Classic workflow (category 0) and Business Rule (category 2) both open
+    // in the classic process editor.
+    return `${orgUrl}/sfa/workflow/edit.aspx?id=${cleanId}`;
+  }
+
+  if (typeNum === 60 || typeNum === 24) {
+    if (!api) return null;
+    try {
+      const [form, envId, solutionId] = await Promise.all([
+        api.rawGet(`/api/data/v9.2/systemforms(${cleanId})?$select=objecttypecode`),
+        api.getEnvironmentId(),
+        api.getDefaultSolutionId(),
+      ]);
+      if (form && form.objecttypecode && envId && solutionId) {
+        return `https://make.powerapps.com/e/${envId}/s/${solutionId}/entity/${form.objecttypecode}/form/edit/${cleanId}`;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  if (typeNum === 26) {
+    if (!api) return null;
+    try {
+      const [view, envId, solutionId] = await Promise.all([
+        api.rawGet(`/api/data/v9.2/savedqueries(${cleanId})?$select=returnedtypecode`),
+        api.getEnvironmentId(),
+        api.getDefaultSolutionId(),
+      ]);
+      if (view && view.returnedtypecode && envId && solutionId) {
+        return `https://make.powerapps.com/e/${envId}/s/${solutionId}/entity/${view.returnedtypecode}/view/edit/${cleanId}`;
+      }
+    } catch (_) {}
+    return null;
   }
 
   const entityMap = {
-    20:  'sdkmessageprocessingstep',  // Plugin step
-    23:  'pluginassembly',
-    24:  'plugintype',
-    26:  'systemform',
-    28:  'savedquery',
-    44:  'workflow',                  // Business rules are workflow records
-    55:  'webresource',
-    60:  'systemform',
-    61:  'savedquery',
-    62:  'userquery',
-    80:  'pluginassembly',
+    61: 'webresource',
+    90: 'plugintype',
+    91: 'pluginassembly',
+    92: 'sdkmessageprocessingstep',
   };
   const etn = entityMap[typeNum];
   if (!etn) return null;
@@ -238,6 +369,7 @@ function buildPluginChainFeature() {
     btn.addEventListener('click', async () => {
       if (isLoading) return;
       const info = state.formInfo;
+      closeSiblingPanels('dependencyResults', 'pluginChainResult');
 
       if (!window.XrmInspectAPI) {
         state.pluginChainResult = { error: 'Módulo API no cargado.' };

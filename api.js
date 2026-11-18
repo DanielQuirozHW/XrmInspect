@@ -164,8 +164,39 @@
 
   // Fetch all attribute metadata for an entity
   async function getEntityAttributes(entityName) {
-    const url = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes?$select=LogicalName,DisplayName,AttributeTypeName,RequiredLevel,IsValidForCreate,IsValidForUpdate,IsCustomAttribute,SchemaName,SourceType,CreatedOn&$orderby=LogicalName&$top=500`;
+    const url = `/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')/Attributes?$select=LogicalName,DisplayName,AttributeTypeName,RequiredLevel,IsValidForCreate,IsValidForUpdate,IsValidForRead,IsCustomAttribute,SchemaName,SourceType,CreatedOn&$orderby=LogicalName&$top=500`;
     return apiGet(url);
+  }
+
+  // Fetch specific field values for a single record, with FormattedValue
+  // annotations so lookups/optionsets/statuscode come back as readable labels
+  // instead of raw GUIDs/numbers. Used to fill in fields that Xrm.Page.data.entity
+  // .attributes omits because they aren't bound to a control on the current form
+  // (e.g. statuscode/statecode or custom fields not placed on this particular form).
+  async function getRecordFieldValues(entitySetName, recordId, fieldNames) {
+    const base = getOrgUrl();
+    const url = `${base}/api/data/v9.2/${entitySetName}(${recordId})?$select=${fieldNames.join(',')}`;
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          'Accept': 'application/json',
+          'OData-MaxVersion': '4.0',
+          'OData-Version': '4.0',
+          'Prefer': 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"',
+        },
+      });
+    } catch (err) {
+      throw new Error('Network error — are you on a Dynamics page? ' + err.message);
+    }
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).error?.message || ''; } catch (_) {}
+      throw new Error(`API ${res.status}: ${detail || res.statusText}`);
+    }
+    return res.json();
   }
 
   // Fetch StateAttributeMetadata and StatusAttributeMetadata option sets for an entity.
@@ -260,6 +291,29 @@
       })
     );
     return results.filter(Boolean);
+  }
+
+  // Generic batched id→record resolver: given an entity set, its primary key
+  // field, and a list of GUIDs, returns a Map<lowercased id, record> with
+  // idField/nameField (+ any extraSelect columns). Used by dependencies.js to
+  // turn a dependency record's raw componentobjectid GUID into a real display
+  // name — RetrieveDependenciesForDelete never returns the name itself, only
+  // the id and componenttype, so a second targeted query per component type
+  // is unavoidable.
+  async function batchGetNames(entitySet, idField, nameField, ids, extraSelect) {
+    if (!ids || !ids.length) return new Map();
+    const BATCH = 10;
+    const select = [idField, nameField].concat(extraSelect || []).join(',');
+    const map = new Map();
+    for (let i = 0; i < ids.length; i += BATCH) {
+      const chunk = ids.slice(i, i + BATCH);
+      const filter = chunk.map(id => `${idField} eq ${id}`).join(' or ');
+      try {
+        const data = await apiGet(`/api/data/v9.2/${entitySet}?$filter=${encodeURIComponent('(' + filter + ')')}&$select=${select}&$top=${BATCH}`);
+        (data.value || []).forEach(r => { if (r[idField]) map.set(String(r[idField]).toLowerCase(), r); });
+      } catch (_) {}
+    }
+    return map;
   }
 
   // Fetch ALL plugin steps (active and inactive) for multiple entity names using two-step filter approach
@@ -378,6 +432,65 @@
     return apiGet(path);
   }
 
+  // The 8 core CRUD+ privilege types shown in Dynamics' own Security Role
+  // editor grid, in the same left-to-right order.
+  const CORE_PRIVILEGE_TYPES = ['Create', 'Read', 'Write', 'Delete', 'Append', 'AppendTo', 'Assign', 'Share'];
+
+  // Fetch which security roles have which access level on an entity's 8 core
+  // privileges — same data Dynamics' own Security Role editor grid shows.
+  //
+  // Two-step approach, deliberately avoiding pulling every role in the org
+  // with every privilege (which is what a naive "list all roles, expand all
+  // their privileges" call would do):
+  //   1. EntityDefinitions(...)?$expand=Privileges — cheap, entity-scoped,
+  //      gives just this entity's ~8-12 privilege GUIDs (no inner $select,
+  //      same 400-on-inner-$select issue as Attributes/Relationships above).
+  //   2. One FetchXML query, `role` joined to `roleprivileges` filtered to
+  //      just those privilege ids — roleprivileges is the role↔privilege
+  //      many-to-many intersect table and isn't reliably queryable via plain
+  //      OData $expand with its own columns (PrivilegeDepthMask lives on the
+  //      intersect row, not on either side), so FetchXML's link-entity is the
+  //      dependable way to pull {role, privilege, depth} triples in one call.
+  // Result rows are capped (fetch count) since a large org can have hundreds
+  // of roles × 8 privileges — same "don't dump unlimited rows" rule as the
+  // FetchXML/compare-records fixes elsewhere in this codebase.
+  async function getRolePrivilegeMatrix(entityLogicalName) {
+    const meta = await apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityLogicalName}')?$select=LogicalName&$expand=Privileges`);
+    const privileges = (meta.Privileges || []).filter(p => CORE_PRIVILEGE_TYPES.includes(p.PrivilegeType));
+    if (!privileges.length) return { privileges: [], roles: [] };
+
+    const idList = privileges.map(p => `<value>${p.PrivilegeId}</value>`).join('');
+    const fetchXml = `<fetch count="5000">` +
+      `<entity name="role">` +
+        `<attribute name="name" /><attribute name="roleid" />` +
+        `<order attribute="name" />` +
+        `<link-entity name="roleprivileges" from="roleid" to="roleid" link-type="inner" alias="rp">` +
+          `<attribute name="privilegedepthmask" /><attribute name="privilegeid" />` +
+          `<filter><condition attribute="privilegeid" operator="in">${idList}</condition></filter>` +
+        `</link-entity>` +
+      `</entity>` +
+    `</fetch>`;
+    const data = await executeFetchXml('roles', fetchXml);
+    const rows = data.value || [];
+
+    // privilegeid → PrivilegeType, so each row can be placed in the right column.
+    const typeByPrivilegeId = new Map(privileges.map(p => [p.PrivilegeId.toLowerCase(), p.PrivilegeType]));
+
+    const roleMap = new Map(); // roleid -> { roleName, access: { Create: depthmask, ... } }
+    rows.forEach(row => {
+      const roleId = row.roleid;
+      const pType = typeByPrivilegeId.get((row['rp.privilegeid'] || '').toLowerCase());
+      if (!pType) return;
+      if (!roleMap.has(roleId)) roleMap.set(roleId, { roleId, roleName: row.name, access: {} });
+      roleMap.get(roleId).access[pType] = row['rp.privilegedepthmask'];
+    });
+
+    return {
+      privileges: CORE_PRIVILEGE_TYPES.filter(t => privileges.some(p => p.PrivilegeType === t)),
+      roles: [...roleMap.values()].sort((a, b) => (a.roleName || '').localeCompare(b.roleName || '')),
+    };
+  }
+
   // ── Phase 5: Business Rules ──────────────────────────────────────────────────
 
   // Fetch business rules (category=2 workflows) — active and inactive.
@@ -471,14 +584,18 @@
     return apiGet(`/api/data/v9.2/EntityDefinitions(LogicalName='${entityName}')?$select=PrimaryIdAttribute,PrimaryNameAttribute`);
   }
 
-  // Run a FetchXML query and follow @odata.nextLink until all pages are collected.
-  // Requests formatted-value annotations so lookups/optionsets come back as
-  // human-readable labels — needed because raw GUIDs never match across environments.
-  async function executeFetchXmlAll(entitySetName, fetchXml, maxRecords = 5000) {
+  // Run a FetchXML query and follow @odata.nextLink until all pages are collected
+  // or maxRecords is hit. Requests formatted-value annotations so lookups/optionsets
+  // come back as human-readable labels — needed because raw GUIDs never match
+  // across environments.
+  // Returns { records, truncated } — truncated is true when more pages existed
+  // beyond maxRecords, so callers can warn instead of silently dropping rows.
+  async function executeFetchXmlAll(entitySetName, fetchXml, maxRecords = 500) {
     const base = getOrgUrl();
     const all = [];
     let url = `${base}/api/data/v9.2/${entitySetName}?fetchXml=${encodeURIComponent(fetchXml)}`;
-    while (url && all.length < maxRecords) {
+    let truncated = false;
+    while (url) {
       let res;
       try {
         res = await fetch(url, {
@@ -505,8 +622,12 @@
       const data = await res.json();
       all.push(...(data.value || []));
       url = data['@odata.nextLink'] || null;
+      if (all.length >= maxRecords) {
+        truncated = !!url;
+        break;
+      }
     }
-    return all;
+    return { records: all, truncated };
   }
 
   // Fetch the Power Platform Environment ID (distinct from the Dataverse
@@ -568,6 +689,7 @@
     // Phase 5
     getEntityMetadataId,
     getEntityRelationships,
+    getRolePrivilegeMatrix,
     getBusinessRules,
     getSavedQuery,
     getWorkflowXaml,
@@ -579,6 +701,8 @@
     getEntityAttributes,
     getStateStatusOptions,
     getPicklistOptions,
+    getRecordFieldValues,
+    batchGetNames,
     rawGet: apiGet,
   };
 

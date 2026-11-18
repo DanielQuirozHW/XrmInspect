@@ -25,7 +25,7 @@
         "*://*.dynamics.com/*",
         "*://*.powerapps.com/*"
       ],
-      "js": ["api.js", "features/ui-core.js", "features/form-info.js", "features/form-inspector.js", "features/dependencies.js", "features/solution-checker.js", "features/debug-plugins.js", "features/debug-webresources.js", "features/solution-inspector.js", "features/view-tools.js", "features/workflow-tools.js", "features/validations.js", "features/my-queries.js"],
+      "js": ["api.js", "features/ui-core.js", "features/form-info.js", "features/form-inspector.js", "features/dependencies.js", "features/solution-inspector.js", "features/view-tools.js", "features/validations.js", "features/my-queries.js"],
       "css": ["sidebar.css"],
       "run_at": "document_idle"
     }

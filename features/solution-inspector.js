@@ -8,17 +8,38 @@ function buildSolutionSection() {
   const orgUrl = window.XrmInspectAPI ? window.XrmInspectAPI.getOrgUrl() : '';
   const isDynamicsHost = orgUrl.includes('dynamics.com');
   if (!isDynamicsHost) {
-    section.appendChild(h('div', { class: 'warn-box' },
-      '⚠ Las herramientas de solución requieren una URL de org Dynamics. Navegá a la solución dentro de tu entorno Dynamics, o esperá la resolución de URL en make.powerapps.com.'
-    ));
+    section.appendChild(buildOrgUrlRequiredNote());
     return section;
   }
 
   section.appendChild(buildSolutionInspectorFeature());
-  section.appendChild(buildMissingDepsFeature());
-  section.appendChild(buildDebugPluginsFeature());
-  section.appendChild(buildDebugWebResourcesFeature());
+  section.appendChild(buildLazyFeatureSection('features/solution-checker.js', 'buildMissingDepsFeature',
+    { icon: '❌', name: 'Verificar Dependencias Faltantes', desc: 'Buscar dependencias no resueltas antes de exportar' }));
+  section.appendChild(buildLazyFeatureSection('features/debug-plugins.js', 'buildDebugPluginsFeature',
+    { icon: '🔍', name: 'Debug Plugin Resolution', desc: 'Trazar resolución de assemblies tipo-91/92 a consola' }));
+  section.appendChild(buildLazyFeatureSection('features/debug-webresources.js', 'buildDebugWebResourcesFeature',
+    { icon: '🌐', name: 'Debug Web Resources', desc: 'Trazar resolución de formularios tipo-26 a consola' }));
   return section;
+}
+
+// On make.powerapps.com the current tab's host isn't the Dataverse org host,
+// so api.js's getOrgUrl() falls back to window.location.host (make.powerapps.com
+// itself) unless tryResolveOrgUrl() has resolved the real org URL via Xrm.Utility
+// in the page. That resolution used to run automatically on every navigation —
+// now it only runs when the user clicks this button.
+function buildOrgUrlRequiredNote() {
+  const row = h('div', { class: 'warn-box', style: 'margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;' },
+    '⚠ Las herramientas de solución requieren una URL de org Dynamics. Navegá a la solución dentro de tu entorno Dynamics, o resolvé la URL del org si estás en make.powerapps.com.'
+  );
+  const resolveBtn = h('button', { class: 'btn-primary', style: 'padding:3px 10px;font-size:11px;flex-shrink:0;' }, 'Resolver URL del Org');
+  resolveBtn.addEventListener('click', async () => {
+    resolveBtn.disabled = true;
+    resolveBtn.textContent = '…';
+    await tryResolveOrgUrl();
+    renderSidebar();
+  });
+  row.appendChild(resolveBtn);
+  return row;
 }
 
 function buildSolutionInspectorFeature() {
@@ -54,6 +75,7 @@ function buildDefaultSolutionWarning() {
 }
 
 async function loadSolutionComponents() {
+  closeSiblingPanels('solutionResults', 'solutionCompsResult');
   const api = window.XrmInspectAPI;
   if (!api) { state.solutionCompsResult = { error: 'Módulo API no cargado.' }; renderSidebar(); return; }
 

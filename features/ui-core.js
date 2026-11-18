@@ -150,6 +150,19 @@ function unlockField(fieldName) {
   }
 }
 
+// Reverts unlockField — re-disables a field this same tool unlocked.
+function lockField(fieldName) {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page) return { error: 'Xrm.Page not available.' };
+    const ctrl = Xrm.Page.getControl(fieldName);
+    if (!ctrl) return { error: 'Control not found: ' + fieldName };
+    ctrl.setDisabled(true);
+    return { success: true, fieldName };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
 // Scans the current form's controls to find every related table it actually
 // touches: lookup targets (getEntityTypes — handles polymorphic lookups) and
 // subgrid targets (getEntityName). Purely for a security-role checklist, so
@@ -344,6 +357,11 @@ function getAllFieldValues() {
   }
 }
 
+// Stub — name used to dispatch to background.js PAGE_FUNCTIONS registry (see
+// getClientUrl below for the same pattern). Actual execution happens in the
+// MAIN world via chrome.scripting.executeScript with background.js's version.
+function getSelectedGridRecordIds() { /* background only */ }
+
 // Phase 5 — Logical Name Overlay: enumerate all control names from Xrm.Page
 function getFormControlNames() {
   try {
@@ -385,16 +403,93 @@ function runInPageContext(fn, args) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+// LAZY FEATURE MODULES — solution-checker.js, debug-plugins.js,
+// debug-webresources.js and workflow-tools.js are NOT in manifest.json's
+// content_scripts (see LAZY_FEATURE_FILES in background.js) — they're only
+// ever used inside the 'solution' or 'workflow' contexts, so we load them on
+// first use instead of parsing/executing them on every Dynamics/Power Apps tab.
+// ══════════════════════════════════════════════════════════════════════════════
+
+const _loadedFeatureFiles = new Set();
+const _pendingFeatureLoads = new Set();
+
+function loadFeatureScript(file) {
+  if (_loadedFeatureFiles.has(file)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: 'loadFeatureScript', file }, (result) => {
+      if (chrome.runtime.lastError || !result || result.error) { resolve(false); return; }
+      _loadedFeatureFiles.add(file);
+      resolve(true);
+    });
+  });
+}
+
+// Renders buildFnName()'s section if its file is already loaded. Otherwise
+// renders a feature-btn styled exactly like the real feature (same icon, name,
+// description) — the only difference is a small "Cargar módulo" caption below
+// the description — so the user can tell what the button does before it's
+// loaded, instead of a generic unlabeled "Cargar" prompt. Merely rendering
+// this (i.e. merely navigating into the solution/workflow context with the
+// sidebar open) must NOT by itself trigger the chrome.scripting.executeScript
+// call — only clicking this card does. meta: { icon, name, desc }.
+function buildLazyFeatureSection(file, buildFnName, meta) {
+  if (typeof window[buildFnName] === 'function') {
+    return window[buildFnName]();
+  }
+  const isPending = _pendingFeatureLoads.has(file);
+  const c = h('div', {});
+  const btn = h('button', { class: isPending ? 'feature-btn active' : 'feature-btn', disabled: isPending },
+    h('span', { class: 'feature-icon' }, meta.icon),
+    h('span', { class: 'feature-text' },
+      h('div', { class: 'feature-name' }, meta.name),
+      h('div', { class: 'feature-desc' }, meta.desc),
+      h('div', { class: 'feature-desc', style: 'font-style:italic;opacity:.75;margin-top:3px;' },
+        isPending ? '⏳ Cargando módulo…' : '↓ Cargar módulo (primera vez)')
+    )
+  );
+  if (!isPending) {
+    btn.addEventListener('click', () => {
+      _pendingFeatureLoads.add(file);
+      renderSidebar();
+      loadFeatureScript(file).then(() => {
+        _pendingFeatureLoads.delete(file);
+        renderSidebar();
+      });
+    });
+  }
+  c.appendChild(btn);
+  return c;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
 // PHASE 4 — SPA NAVIGATION  (500ms poll catches URL changes without page reload)
 // ══════════════════════════════════════════════════════════════════════════════
 
+// Polling only runs while the sidebar is open (see startSpaPolling/stopSpaPolling,
+// toggled from toggleSidebar) — no point burning a 500ms timer in every
+// background tab when there's no panel to update. popstate stays wired
+// unconditionally since it's a real event listener, not a poll.
+let _spaPollInterval = null;
+let _spaLastUrl = window.location.href;
+
+function _spaPollTick() {
+  const url = window.location.href;
+  if (url !== _spaLastUrl) { _spaLastUrl = url; handleNavigationChange(); }
+}
+
+function startSpaPolling() {
+  if (_spaPollInterval) return;
+  _spaPollTick(); // catch up immediately — URL may have changed while paused
+  _spaPollInterval = setInterval(_spaPollTick, 500);
+}
+
+function stopSpaPolling() {
+  if (_spaPollInterval) { clearInterval(_spaPollInterval); _spaPollInterval = null; }
+}
+
 function initSpaNavigation() {
-  let lastUrl = window.location.href;
-  setInterval(() => {
-    const url = window.location.href;
-    if (url !== lastUrl) { lastUrl = url; handleNavigationChange(); }
-  }, 500);
   window.addEventListener('popstate', handleNavigationChange);
+  if (state.sidebarOpen) startSpaPolling();
 }
 
 function handleNavigationChange() {
@@ -407,11 +502,13 @@ function handleNavigationChange() {
   state.settingsOpen = false;
   state.formInfo = null;
   state.formInfoError = null;
+  state.formInfoRequested = false;
   state.fieldResult = null;
   state.subgridResult = null;
   state.unlockResult = null;
   state.showHiddenFieldsResult = null;
   state.relatedTablesResult = null;
+  state.rolePrivilegeMatrixResult = null;
   state.fieldDepsResult = null;
   state.pluginChainResult = null;
   state.solutionInfo = null;
@@ -427,15 +524,21 @@ function handleNavigationChange() {
   state.fieldValuesResult = null;
   state.unsavedDiffResult = null;
   state.compareRecordsResult = null;
+  state.selectedRecordsValuesResult = null;
   // Injected overlay labels are gone after SPA DOM swap — clean our reference set
   removeLogicalNameLabels();
-  tryResolveOrgUrl();
+  // No auto-fetch here — form info and (on make.powerapps.com) the org URL
+  // both now require an explicit user click (see buildFormInfoCard's Cargar
+  // button and buildSolutionSection's "Resolver URL del Org" button) instead
+  // of firing a Web API / chrome.scripting.executeScript call on every
+  // navigation, including in tabs where the sidebar is never opened.
   if (state.sidebarOpen) {
     renderSidebar();
-    if (newCtx === 'form') {
-      tryAutoLoadFormInfo(500);
-      // Re-apply logical name overlay after the new form DOM settles
-      if (state.logicalNamesVisible) setTimeout(() => applyLogicalNameOverlay(), 1200);
+    // Re-apply logical name overlay after the new form DOM settles — this is
+    // NOT a fresh auto-load, it's continuing a toggle the user already turned
+    // on explicitly before this navigation happened.
+    if (newCtx === 'form' && state.logicalNamesVisible) {
+      setTimeout(() => applyLogicalNameOverlay(), 1200);
     }
   }
 }
@@ -538,28 +641,31 @@ function createResizeHandle() {
   // Position handle at current sidebar width so it's ready when sidebar opens
   handle.style.right = host.offsetWidth + 'px';
 
-  let dragging = false, startX = 0, startW = 0;
+  let startX = 0, startW = 0;
 
-  handle.addEventListener('mousedown', (e) => {
-    dragging = true; startX = e.clientX; startW = host.offsetWidth;
-    handle.classList.add('dragging');
-    document.body.style.userSelect = 'none';
-    e.preventDefault();
-  });
-
-  document.addEventListener('mousemove', (e) => {
-    if (!dragging) return;
+  // mousemove/mouseup only get attached to document for the duration of an
+  // actual drag, instead of sitting on every mouse movement on the page forever.
+  function onDragMove(e) {
     const newW = Math.max(MIN, Math.min(MAX, startW + (startX - e.clientX)));
     host.style.setProperty('--sidebar-width', newW + 'px');
     handle.style.right = newW + 'px';
-  });
+  }
 
-  document.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging = false;
+  function onDragEnd() {
     handle.classList.remove('dragging');
     document.body.style.userSelect = '';
     try { localStorage.setItem(KEY, host.offsetWidth); } catch (_) {}
+    document.removeEventListener('mousemove', onDragMove);
+    document.removeEventListener('mouseup', onDragEnd);
+  }
+
+  handle.addEventListener('mousedown', (e) => {
+    startX = e.clientX; startW = host.offsetWidth;
+    handle.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+    document.addEventListener('mousemove', onDragMove);
+    document.addEventListener('mouseup', onDragEnd);
+    e.preventDefault();
   });
 
   return handle;
@@ -569,27 +675,43 @@ function createResizeHandle() {
 // COMPONENT TYPE CONSTANTS
 // ══════════════════════════════════════════════════════════════════════════════
 
+// Component type numbers per Microsoft's OFFICIAL "componenttype" global
+// choice (learn.microsoft.com/power-apps/developer/data-platform/reference/
+// entities/solutioncomponent — fetched 2026-09-19). The numbers this map used
+// to have (26=Formulario, 28/61/62=Vista, 55=Recurso Web, 90/91 swapped
+// relative to Plugin Type/Plugin Assembly) did NOT match that table — that
+// mismatch was the actual root cause of "¿Qué usa este campo?" showing wrong
+// group labels and opening the wrong URL (Bug E), not a bug in the URL-
+// building code itself. Verified correct values: 26=Saved Query (View),
+// 29=Workflow (covers classic workflows, business rules AND modern Power
+// Automate flows — they're all rows in the same `workflow` table,
+// disambiguated only by its `category` field, resolved at runtime in
+// resolveDependencyNames() below), 60=System Form, 61=Web Resource,
+// 90=Plugin Type, 91=Plugin Assembly, 92=SDK Message Processing Step.
+// NOTE: solution-inspector.js's SOL_COMP_TYPE (below) and solution-checker.js's
+// hardcoded componenttype checks were NOT audited against this same table —
+// flagged separately, not fixed here (out of scope for this round).
 const COMP_TYPE = {
-  1:  { name: 'Entidad',              group: 'other',   icon: '🗃️' },
-  2:  { name: 'Campo',               group: 'other',   icon: '🏷️' },
-  3:  { name: 'Relación',            group: 'other',   icon: '🔗' },
-  20: { name: 'Paso SDK',            group: 'plugins', icon: '🔌' },
-  23: { name: 'Ensamblado Plugin',   group: 'plugins', icon: '🔌' },
-  24: { name: 'Tipo de Plugin',      group: 'plugins', icon: '🔌' },
-  26: { name: 'Formulario',          group: 'forms',   icon: '📋' },
-  28: { name: 'Vista (Saved Query)', group: 'views',   icon: '👁️' },
-  29: { name: 'Workflow / Flow',     group: 'flows',   icon: '🔁' },
-  44: { name: 'Regla de Negocio',    group: 'rules',   icon: '📜' },
-  48: { name: 'Reporte',             group: 'other',   icon: '📊' },
-  55: { name: 'Recurso Web',         group: 'other',   icon: '🌐' },
-  60: { name: 'Formulario Sistema',  group: 'forms',   icon: '📋' },
-  61: { name: 'Vista',               group: 'views',   icon: '👁️' },
-  62: { name: 'Vista de Usuario',    group: 'views',   icon: '👁️' },
-  71: { name: 'Gráfico',             group: 'views',   icon: '📊' },
-  80: { name: 'Ensamblado Plugin',   group: 'plugins', icon: '🔌' },
-  81: { name: 'Canvas App',          group: 'flows',   icon: '📱' },
-  89: { name: 'Referencia Conexión', group: 'flows',   icon: '🔗' },
-  91: { name: 'API Personalizada',   group: 'plugins', icon: '⚡' },
+  1:   { name: 'Entidad',             group: 'other',   icon: '🗃️' },
+  2:   { name: 'Campo',               group: 'other',   icon: '🏷️' },
+  3:   { name: 'Relación',            group: 'other',   icon: '🔗' },
+  9:   { name: 'Opción Global',       group: 'other',   icon: '📋' },
+  24:  { name: 'Formulario (legacy)', group: 'forms',   icon: '📋' },
+  26:  { name: 'Vista (Saved Query)', group: 'views',   icon: '👁️' },
+  29:  { name: 'Workflow',            group: 'flows',   icon: '🔁' }, // overridden per-item once category resolves — see resolveDependencyNames
+  31:  { name: 'Reporte',             group: 'other',   icon: '📊' },
+  59:  { name: 'Gráfico',             group: 'views',   icon: '📊' },
+  60:  { name: 'Formulario',          group: 'forms',   icon: '📋' },
+  61:  { name: 'Recurso Web',         group: 'other',   icon: '🌐' },
+  63:  { name: 'Rol de Conexión',     group: 'other',   icon: '🔗' },
+  70:  { name: 'Perfil Seg. Campo',   group: 'other',   icon: '🔒' },
+  90:  { name: 'Tipo de Plugin',      group: 'plugins', icon: '🔌' },
+  91:  { name: 'Ensamblado Plugin',   group: 'plugins', icon: '🔌' },
+  92:  { name: 'Paso SDK',            group: 'plugins', icon: '🔌' },
+  300: { name: 'Canvas App',          group: 'flows',   icon: '📱' },
+  371: { name: 'Conector',            group: 'flows',   icon: '🔗' },
+  372: { name: 'Conector',            group: 'flows',   icon: '🔗' },
+  380: { name: 'Variable de Entorno', group: 'other',   icon: '⚙️' },
 };
 
 // Component type names for the solutioncomponents entity (different numbering from COMP_TYPE)
@@ -1323,6 +1445,11 @@ const state = {
     return { info: true, inspectors: true, dependencies: false, utilities: false };
   })(),
   formInfoError: null,
+  // true once the user has explicitly clicked "Cargar" for form info on this
+  // page — distinguishes "not requested yet" (show the Cargar button) from
+  // "requested, awaiting response" (show the spinner) now that form info is
+  // no longer auto-loaded on navigation/sidebar-open.
+  formInfoRequested: false,
   formXmlResult: null,
   entityMetadataResult: null,
   formSummaryResult: null,  // "Resumen del Formulario" — { tabs, subgrids } parsed from FormXML
@@ -1330,8 +1457,10 @@ const state = {
   fieldValuesResult: null,   // "Ver Valores del Registro" — full attribute/value dump
   unsavedDiffResult: null,   // "¿Por qué dice Sin guardar?" — dirty-field diagnostic
   compareRecordsResult: null, // "Comparar Registros (DEV vs PROD)" — { entityName, fieldNames, records } | { error }
+  selectedRecordsValuesResult: null, // "Ver Valores de Registros Seleccionados" — { entityName, records, truncated } | { error }
   showHiddenFieldsResult: null, // "Mostrar Campos Ocultos" — { shown, fields } | { error }
   relatedTablesResult: null, // "Tablas para Rol de Seguridad" — { lookups, subgrids } | { error }
+  rolePrivilegeMatrixResult: null, // "¿Qué roles tienen permisos sobre esta tabla?" — { privileges, roles } | { error }
   // Validaciones tab
   validationsEditingId: null,   // null=list | 'new' | <id>=editing
   validationsRunningId: null,   // null | 'all' | <id>
@@ -1512,13 +1641,39 @@ function createFAB() {
     }, 150);
   });
 
-  // Drag logic
-  let dragging = false, dragMoved = false;
+  // Drag logic — mousemove/mouseup only attached to document for the duration
+  // of an actual drag (same fix as the sidebar resize handle below): the FAB
+  // is created once in init() for every tab, so permanently-attached listeners
+  // here fired on every mouse movement on every Dynamics/Power Apps tab.
+  let dragMoved = false;
   let startX = 0, startY = 0, startLeft = 0, startTop = 0;
+
+  function onFabDragMove(e) {
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragMoved = true;
+    if (!dragMoved) return;
+    const c = clampPos(startLeft + dx, startTop + dy);
+    wrap.style.left = c.x + 'px';
+    wrap.style.top  = c.y + 'px';
+  }
+
+  function onFabDragEnd() {
+    document.body.style.userSelect = '';
+    if (dragMoved) {
+      try {
+        localStorage.setItem(FAB_POS_KEY, JSON.stringify({
+          x: parseInt(wrap.style.left, 10),
+          y: parseInt(wrap.style.top,  10),
+        }));
+      } catch (_) {}
+    }
+    document.removeEventListener('mousemove', onFabDragMove);
+    document.removeEventListener('mouseup', onFabDragEnd);
+  }
 
   fab.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
-    dragging  = true;
     dragMoved = false;
     const rect = wrap.getBoundingClientRect();
     startX    = e.clientX;
@@ -1530,32 +1685,9 @@ function createFAB() {
     wrap.style.right  = 'auto';
     wrap.style.bottom = 'auto';
     document.body.style.userSelect = 'none';
+    document.addEventListener('mousemove', onFabDragMove);
+    document.addEventListener('mouseup', onFabDragEnd);
     e.preventDefault();
-  });
-
-  document.addEventListener('mousemove', (e) => {
-    if (!dragging) return;
-    const dx = e.clientX - startX;
-    const dy = e.clientY - startY;
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragMoved = true;
-    if (!dragMoved) return;
-    const c = clampPos(startLeft + dx, startTop + dy);
-    wrap.style.left = c.x + 'px';
-    wrap.style.top  = c.y + 'px';
-  });
-
-  document.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging = false;
-    document.body.style.userSelect = '';
-    if (dragMoved) {
-      try {
-        localStorage.setItem(FAB_POS_KEY, JSON.stringify({
-          x: parseInt(wrap.style.left, 10),
-          y: parseInt(wrap.style.top,  10),
-        }));
-      } catch (_) {}
-    }
   });
 
   fab.addEventListener('click', () => {
@@ -1682,7 +1814,8 @@ function buildBody(ctx) {
     } else if (ctx === 'view') {
       body.appendChild(buildViewSection());
     } else if (ctx === 'workflow') {
-      body.appendChild(buildWorkflowSection());
+      body.appendChild(buildLazyFeatureSection('features/workflow-tools.js', 'buildWorkflowSection',
+        { icon: '⚙', name: 'Herramientas de Workflow', desc: 'Descargar o copiar el XAML del proceso' }));
     } else {
       body.appendChild(buildLockedMessage());
     }
@@ -1719,6 +1852,42 @@ function buildTabBar() {
 
 function saveSectionStates(states) {
   try { sessionStorage.setItem('xrmInspectSections', JSON.stringify(states)); } catch (_) {}
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ACCORDION GROUPS — centralized cross-panel exclusion.
+//
+// Bug: independent result-panel state fields (e.g. state.formSummaryResult and
+// state.entityMetadataResult) each toggled themselves fine in isolation, but
+// nothing stopped two of them from being open at once — opening "Metadata"
+// while "Resumen" was already open left both mounted, stacked in the DOM, so
+// re-clicking "Resumen" just closed IT (self-toggle already worked) while the
+// other huge panel was still sitting there, making it look like nothing
+// happened. This was reported repeatedly across form-info.js, form-inspector.js,
+// dependencies.js, solution-inspector.js and view-tools.js because every file
+// had its own copy of the same "open independently, never close siblings"
+// pattern. PANEL_GROUPS + closeSiblingPanels() below is the single, centralized
+// fix every one of those click handlers now calls into — no per-file patches.
+//
+// Every group lists the exact state field names that render as sibling
+// result-panels within the same visual area (same collapsible section / same
+// card), so opening one automatically closes the others in its group. Re-
+// clicking the one already open still just closes it — that per-panel toggle
+// logic is untouched, this only adds the missing cross-panel exclusion.
+const PANEL_GROUPS = {
+  formInfoTools:        ['formSummaryResult', 'entityMetadataResult'],           // form-info.js — Resumen / Metadata
+  formInspectorResults: ['fieldResult', 'subgridResult', 'unlockResult', 'showHiddenFieldsResult'], // form-inspector.js — Inspectores
+  recordDataResults:    ['fieldValuesResult', 'unsavedDiffResult'],              // form-inspector.js — Datos del Registro
+  dependencyResults:    ['fieldDepsResult', 'pluginChainResult'],                // dependencies.js — Dependencias
+  utilityResults:       ['businessRulesResult', 'relatedTablesResult', 'rolePrivilegeMatrixResult'], // form-inspector.js — Utilidades
+  solutionResults:      ['solutionCompsResult', 'missingDepsResult'],            // solution-inspector.js / solution-checker.js
+  viewResults:          ['viewResult', 'compareRecordsResult', 'selectedRecordsValuesResult'], // view-tools.js
+};
+
+// Call this right before opening (setting non-null) any field listed in a
+// PANEL_GROUPS entry, passing that same field as exceptField.
+function closeSiblingPanels(groupId, exceptField) {
+  (PANEL_GROUPS[groupId] || []).forEach(f => { if (f !== exceptField) state[f] = null; });
 }
 
 function buildCollapsibleSection(id, title, defaultOpen, contentBuilder) {
@@ -1813,6 +1982,16 @@ function toggleSidebar() {
   if (host) host.classList.toggle('open', state.sidebarOpen);
   if (fab)  fab.classList.toggle('open', state.sidebarOpen);
 
+  if (state.sidebarOpen) {
+    startSpaPolling();
+  } else {
+    stopSpaPolling();
+    // Closing mid pick-mode used to leave the capture-phase click/mouseover/
+    // mouseout/keydown listeners (and the page-wide crosshair cursor) attached
+    // forever — cancel whatever pick mode is active, no-op if none is.
+    cancelPickingQuiet();
+  }
+
   // The FAB sits bottom-right at max z-index (2147483647) so it floats above
   // the Dynamics page — but the open sidebar docks against that same right
   // edge (z-index 2147483645), so the FAB ends up stacked on top of whatever
@@ -1835,10 +2014,8 @@ function toggleSidebar() {
       setTimeout(() => { handle.style.right = host.offsetWidth + 'px'; }, 250);
     }
   }
-  // Auto-load form info when opening on a form
-  if (state.sidebarOpen && state.context === 'form' && !state.formInfo) {
-    tryAutoLoadFormInfo(300);
-  }
+  // Opening the panel no longer auto-fetches form info — the user clicks
+  // "Cargar" in buildFormInfoCard() same as on first load of any other page.
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -1860,7 +2037,10 @@ function init() {
   createResizeHandle();
   loadQueriesFromStorage();
   initSpaNavigation();
-  tryResolveOrgUrl();
+  // tryResolveOrgUrl() no longer runs automatically here — it used to fire a
+  // chrome.scripting.executeScript call on every single Dynamics/Power Apps
+  // tab load. It's now triggered explicitly by the "Resolver URL del Org"
+  // button in buildSolutionSection() (the only context where it's load-bearing).
 
   // Alt+X keyboard shortcut to toggle sidebar
   document.addEventListener('keydown', (e) => {

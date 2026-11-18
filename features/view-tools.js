@@ -17,7 +17,158 @@ function buildViewSection() {
 
   section.appendChild(buildViewToolsFeature(viewId, entityName));
   section.appendChild(buildCompareRecordsFeature(entityName, viewId));
+  section.appendChild(buildSelectedRecordsValuesFeature(entityName));
   return section;
+}
+
+// ── Ver Valores de Registros Seleccionados ───────────────────────────────────
+// View-context equivalent of form-inspector.js's "Ver Valores del Registro"
+// (Bug 1 fix) — brings back statecode/statuscode/createdon/modifiedon + every
+// IsCustomAttribute field, but for each record currently CHECKED in the grid
+// instead of a single form's record. There's no Xrm.Page here (this is a list
+// view, not a form), so this always goes through the Web API rather than
+// merging with any live client-side attribute collection.
+
+const SELECTED_RECORDS_LIMIT = 20;
+
+// Same field-selection rule as form-inspector.js's mergeAlwaysIncludeFields —
+// duplicated rather than shared because the two live in different contexts
+// (form vs. view) and each already stands alone architecturally in this codebase.
+async function getAlwaysIncludeFieldNames(entityName, api) {
+  const ALWAYS = ['statecode', 'statuscode', 'createdon', 'modifiedon'];
+  let attrs = [];
+  try { attrs = (await api.getEntityAttributes(entityName)).value || []; } catch (_) {}
+  const customNames = attrs
+    .filter(a => a.IsCustomAttribute && a.IsValidForRead !== false)
+    .filter(a => {
+      const t = (a.AttributeTypeName && a.AttributeTypeName.Value) ? a.AttributeTypeName.Value : String(a.AttributeTypeName || '');
+      return t !== 'VirtualType' && t !== 'ImageType' && t !== 'FileType';
+    })
+    .map(a => a.LogicalName);
+  return [...new Set([...ALWAYS, ...customNames])];
+}
+
+function buildSelectedRecordsValuesFeature(entityName) {
+  const c = h('div', {});
+  const isLoading = state.selectedRecordsValuesResult && state.selectedRecordsValuesResult.loading;
+  const btn = h('button', { class: 'feature-btn', disabled: !!isLoading });
+  btn.appendChild(h('span', { class: 'feature-icon' }, '📄'));
+  btn.appendChild(h('span', { class: 'feature-text' },
+    h('div', { class: 'feature-name' }, isLoading ? 'Buscando…' : 'Ver Valores de Registros Seleccionados'),
+    h('div', { class: 'feature-desc' }, '⚠ Experimental — requiere tener registros tildados en la grilla')
+  ));
+
+  btn.addEventListener('click', async () => {
+    if (isLoading) return;
+    if (state.selectedRecordsValuesResult) { state.selectedRecordsValuesResult = null; renderSidebar(); return; }
+    closeSiblingPanels('viewResults', 'selectedRecordsValuesResult');
+    state.selectedRecordsValuesResult = { loading: true, entityName };
+    renderSidebar();
+
+    const api = window.XrmInspectAPI;
+    if (!api) { state.selectedRecordsValuesResult = { entityName, error: 'Módulo API no cargado.' }; renderSidebar(); return; }
+
+    const sel = await runInPageContext(getSelectedGridRecordIds, []);
+    if (sel.error) { state.selectedRecordsValuesResult = { entityName, error: sel.error }; renderSidebar(); return; }
+    if (!sel.ids || !sel.ids.length) {
+      state.selectedRecordsValuesResult = {
+        entityName,
+        error: 'No se detectaron registros tildados. Esta detección es experimental (lee el DOM de la grilla, no una API oficial) — si tildaste registros y seguís viendo este error, probablemente no reconoce el grid de tu versión de UCI.',
+      };
+      renderSidebar();
+      return;
+    }
+
+    try {
+      const entitySet = await api.getEntitySetName(entityName);
+      const fieldNames = await getAlwaysIncludeFieldNames(entityName, api);
+      const truncated = sel.ids.length > SELECTED_RECORDS_LIMIT;
+      const idsToFetch = sel.ids.slice(0, SELECTED_RECORDS_LIMIT);
+
+      const records = await Promise.all(idsToFetch.map(async id => {
+        try {
+          const data = await api.getRecordFieldValues(entitySet, id, fieldNames);
+          const fields = fieldNames.map(name => {
+            const formatted = data[`${name}@OData.Community.Display.V1.FormattedValue`];
+            const raw = data[name];
+            return { logicalName: name, value: formatted != null ? formatted : (raw == null ? null : String(raw)) };
+          });
+          return { id, fields };
+        } catch (err) {
+          return { id, error: err.message || String(err) };
+        }
+      }));
+
+      state.selectedRecordsValuesResult = { entityName, records, truncated, totalSelected: sel.ids.length };
+    } catch (err) {
+      state.selectedRecordsValuesResult = { entityName, error: err.message || String(err) };
+    }
+    renderSidebar();
+  });
+
+  c.appendChild(btn);
+  if (state.selectedRecordsValuesResult) c.appendChild(buildSelectedRecordsValuesPanel(state.selectedRecordsValuesResult));
+  return c;
+}
+
+function buildSelectedRecordsValuesPanel(result) {
+  const panel = h('div', { class: 'xml-panel' });
+  const closeBtn = h('button', { class: 'results-close', onclick: () => { state.selectedRecordsValuesResult = null; renderSidebar(); } }, '✕');
+  panel.appendChild(h('div', { class: 'xml-panel-bar' }, h('span', {}, '📄 Valores de Registros Seleccionados'), closeBtn));
+
+  if (result.loading) { panel.appendChild(h('div', { style: 'padding:10px;' }, spinner())); return panel; }
+  if (result.error)   { panel.appendChild(h('div', { class: 'error-box' }, '⚠ ' + result.error)); return panel; }
+
+  const content = h('div', { style: 'padding:10px;' });
+
+  if (result.truncated) {
+    content.appendChild(h('div', { class: 'warn-box', style: 'margin-bottom:8px;font-size:11px;' },
+      `⚠ Mostrando los primeros ${SELECTED_RECORDS_LIMIT} de ${result.totalSelected} registros tildados.`));
+  }
+
+  // Independent per-record collapsibles — several can be open at once on
+  // purpose (unlike the cross-feature accordion groups in ui-core.js), since
+  // comparing more than one expanded record side by side is the whole point.
+  result.records.forEach(rec => {
+    const card = h('div', { class: 'dep-group' });
+    let open = false;
+    const header = h('div', { class: 'dep-group-header' },
+      h('span', { class: 'dep-group-title' }, rec.id),
+      h('span', { class: 'dep-group-count' }, rec.error ? '⚠' : String(rec.fields.length)),
+      h('span', { class: 'dep-group-chevron' }, '›')
+    );
+    const body = h('div', { class: 'dep-items' });
+
+    if (rec.error) {
+      body.appendChild(h('div', { class: 'error-box' }, '⚠ ' + rec.error));
+    } else {
+      const copyBtn = h('button', { class: 'form-info-btn', style: 'margin:4px 0;' }, '📋 Copiar');
+      copyBtn.addEventListener('click', () => {
+        const text = rec.fields.map(f => `${f.logicalName} = ${f.value ?? '(vacío)'}`).join('\n');
+        copyText(text, copyBtn);
+      });
+      body.appendChild(copyBtn);
+      const table = h('table', { class: 'meta-table' });
+      table.appendChild(h('tr', {}, h('th', {}, 'Nombre lógico'), h('th', {}, 'Valor')));
+      rec.fields.forEach(f => {
+        table.appendChild(h('tr', {}, h('td', {}, f.logicalName), h('td', {}, f.value == null ? '(vacío)' : String(f.value))));
+      });
+      body.appendChild(table);
+    }
+
+    header.addEventListener('click', () => {
+      open = !open;
+      body.classList.toggle('open', open);
+      header.querySelector('.dep-group-chevron').classList.toggle('open', open);
+    });
+
+    card.appendChild(header);
+    card.appendChild(body);
+    content.appendChild(card);
+  });
+
+  panel.appendChild(content);
+  return panel;
 }
 
 // ── Comparar Registros entre Entornos ────────────────────────────────────────
@@ -41,6 +192,7 @@ function buildCompareRecordsFeature(entityName, viewId) {
   btn.addEventListener('click', async () => {
     if (isLoading) return;
     if (state.compareRecordsResult) { state.compareRecordsResult = null; renderSidebar(); return; }
+    closeSiblingPanels('viewResults', 'compareRecordsResult');
     state.compareRecordsResult = { loading: true, entityName };
     renderSidebar();
     const api = window.XrmInspectAPI;
@@ -78,8 +230,8 @@ function buildCompareRecordsFeature(entityName, viewId) {
       });
       const fetchXml = new XMLSerializer().serializeToString(viewDoc);
 
-      const records = await api.executeFetchXmlAll(entitySetName, fetchXml);
-      state.compareRecordsResult = { entityName, primaryName, fieldNames, records };
+      const { records, truncated } = await api.executeFetchXmlAll(entitySetName, fetchXml);
+      state.compareRecordsResult = { entityName, primaryName, fieldNames, records, truncated };
     } catch (err) {
       state.compareRecordsResult = { entityName, error: err.message };
     }
@@ -151,6 +303,11 @@ function buildCompareRecordsPanel(result) {
     `${result.records.length} registro(s) · ${result.fieldNames.length} campo(s) (todos los de la entidad, según el filtro/orden de esta vista). ` +
     'Los GUID se omiten a propósito porque nunca coinciden entre entornos — copiá este texto en cada entorno (DEV, PROD) y comparalo con un diff.'
   ));
+  if (result.truncated) {
+    content.appendChild(h('div', { class: 'warn-box', style: 'margin:6px 0;font-size:11px;' },
+      `⚠ Mostrando los primeros ${result.records.length} registros — la vista tiene más. Agregá un filtro más específico en la vista para acotar el resultado.`
+    ));
+  }
 
   content.appendChild(h('pre', {}, text));
 
@@ -169,6 +326,7 @@ function buildViewToolsFeature(viewId, entityName) {
   );
   btn.addEventListener('click', async () => {
     if (state.viewResult && state.viewResult.loading) return;
+    closeSiblingPanels('viewResults', 'viewResult');
     state.viewResult = { loading: true, viewId, entityName };
     renderSidebar();
     const api = window.XrmInspectAPI;

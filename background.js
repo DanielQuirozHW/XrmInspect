@@ -86,6 +86,19 @@ function unlockField(fieldName) {
   }
 }
 
+// Reverts unlockField — re-disables a field this same tool unlocked.
+function lockField(fieldName) {
+  try {
+    if (typeof Xrm === 'undefined' || !Xrm.Page) return { error: 'Xrm.Page no disponible.' };
+    const ctrl = Xrm.Page.getControl(fieldName);
+    if (!ctrl) return { error: 'Control no encontrado: ' + fieldName };
+    ctrl.setDisabled(true);
+    return { success: true, fieldName };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
 function getSubgridInfo(subgridName) {
   try {
     if (typeof Xrm === 'undefined' || !Xrm.Page) return { error: 'Xrm.Page no disponible.' };
@@ -276,6 +289,42 @@ function getFormControlNames() {
   }
 }
 
+// UNVERIFIED / best-effort — there is no officially documented Client API to
+// read the MAIN grid's row selection from arbitrary injected script.
+// getGrid().getSelectedRows() only exists for a form's subgrid control
+// (Xrm.Page.getControl("name").getGrid()) or, for the main grid, as the
+// PrimaryControl argument the platform injects into a ribbon command handler
+// — neither is reachable from here. This scrapes the rendered grid DOM
+// instead (rows with aria-selected="true", falling back to checked row
+// checkboxes), which is NOT a supported API and can break on any Microsoft
+// UCI grid control update without notice. Needs validation against a real org.
+function getSelectedGridRecordIds() {
+  try {
+    const GUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    const ids = new Set();
+
+    document.querySelectorAll('[role="row"][aria-selected="true"]').forEach(row => {
+      const raw = row.getAttribute('data-id') || row.getAttribute('data-lp-id') || row.id || '';
+      const m = raw.match(GUID_RE);
+      if (m) ids.add(m[0].toLowerCase());
+    });
+
+    if (!ids.size) {
+      document.querySelectorAll('input[type="checkbox"]:checked').forEach(cb => {
+        const row = cb.closest('[role="row"]');
+        if (!row) return;
+        const raw = row.getAttribute('data-id') || row.getAttribute('data-lp-id') || row.id || '';
+        const m = raw.match(GUID_RE);
+        if (m) ids.add(m[0].toLowerCase());
+      });
+    }
+
+    return { ids: [...ids] };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
 // Returns the org client URL from Xrm.Utility — used on make.powerapps.com to
 // resolve the actual Dynamics org URL so API calls are routed correctly.
 function getClientUrl() {
@@ -286,16 +335,33 @@ function getClientUrl() {
   }
 }
 
+// ── Lazily-loaded feature scripts ─────────────────────────────────────────────
+// Not in manifest.json's content_scripts — they're only relevant inside one
+// specific context (solution / workflow) and were previously parsed+executed
+// on every single Dynamics/Power Apps tab regardless of whether the user ever
+// opened that section. Loaded on demand via loadFeatureScript below, into the
+// same ISOLATED world as the manifest-declared content scripts (the default
+// world for chrome.scripting.executeScript with `files`), so they share
+// globals with the rest of the feature files exactly like a static <script> would.
+const LAZY_FEATURE_FILES = new Set([
+  'features/solution-checker.js',
+  'features/debug-plugins.js',
+  'features/debug-webresources.js',
+  'features/workflow-tools.js',
+]);
+
 // Registry: maps message fnName → function reference
 const PAGE_FUNCTIONS = {
   getFormInfo,
   getFieldInfo,
   unlockField,
+  lockField,
   showAllHiddenFields,
   hideFields,
   getRelatedTables,
   getSubgridInfo,
   getFormControlNames,
+  getSelectedGridRecordIds,
   getAllFieldValues,
   getClientUrl,
 };
@@ -348,6 +414,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       args: message.args || [],
     }).then(results => {
       sendResponse(results[0]?.result ?? { error: 'No result returned' });
+    }).catch(err => {
+      sendResponse({ error: err.message });
+    });
+    return true; // keep channel open for async response
+  }
+
+  // Inject one of the deferred feature scripts into the ISOLATED world of the
+  // calling tab. Content script sends { action: 'loadFeatureScript', file }.
+  if (message.action === 'loadFeatureScript') {
+    if (!LAZY_FEATURE_FILES.has(message.file)) {
+      sendResponse({ error: 'Unknown feature file: ' + message.file });
+      return;
+    }
+    const tabId = sender.tab && sender.tab.id;
+    if (!tabId) {
+      sendResponse({ error: 'No sender tab ID — message must come from a content script.' });
+      return;
+    }
+    chrome.scripting.executeScript({
+      target: { tabId },
+      files: [message.file],
+    }).then(() => {
+      sendResponse({ ok: true });
     }).catch(err => {
       sendResponse({ error: err.message });
     });
